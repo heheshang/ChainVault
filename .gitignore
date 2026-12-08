@@ -1,0 +1,19 @@
+# 本地环境变量(绝不入库: 含数据库密码 / 私钥 / 助记词)
+.env
+.env.*
+!.env.example
+
+# 测试覆盖率
+coverage.out
+coverage.html
+
+# 编译产物
+/bin/
+/dist/
+*.exe
+
+# 编辑器 / 系统
+.DS_Store
+.idea/
+.vscode/
+.cursor/
