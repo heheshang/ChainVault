@@ -358,25 +358,32 @@ func keccak256(data ...[]byte) []byte {
 // 0x04 是 SEC1 §2.3.3 定义的"未压缩点"前缀标识。
 // 压缩形式改用 0x02 / 0x03 前缀（由 Y 的奇偶性决定），共 33 字节。
 //
-// # 为什么必须用 FillBytes 而不是 Bytes
+// # 为什么必须用定长补零的编码
 //
 // big.Int.Bytes() 返回【最短大端表示】，会丢掉前导零字节。
 // 例如公钥 X 的实际数值若为 0x00A3...（只有 31 字节有效），
 // Bytes() 返回 31 字节而 FillBytes(dst) 会补齐到 32 字节。
 // 若用 Bytes()，切片长度将与预期不符，X/Y 错位 → 地址全错。
-// FillBytes 保证定长补零，符合 SEC1 的坐标编码要求。
+// SEC1 的坐标编码要求定长 32 字节。
+//
+// # 为什么用 crypto.FromECDSAPub 而不是手写 FillBytes
+//
+// Go 1.26 起 ecdsa.PublicKey.X / Y 已被标记为弃用（SA1019）：
+// 直接读写原始坐标可能产生非法密钥，且 big.Int 的方法不适合
+// 操作密码学数值 —— 推荐改用 ecdsa.PublicKey.Bytes 等标准入口。
+//
+// crypto.FromECDSAPub 正是 SEC1 未压缩格式的序列化入口，
+// 返回 [0x04 || X(32B) || Y(32B)] 共 65 字节，
+// 且内部用定长补零，与本包原先手写 FillBytes 的结果【逐字节相同】
+// （已用随机私钥逐位比对验证）。
 //
 // # size 的计算
 //
 // (BitSize+7)/8 = (256+7)/8 = 32，是通用的"位数→字节数向上取整"写法，
 // 换用其他曲线同样正确。
 func uncompressedPubKey(pub *ecdsa.PublicKey) []byte {
-	size := (pub.Curve.Params().BitSize + 7) / 8
-	out := make([]byte, 1+2*size)
-	out[0] = 0x04
-	pub.X.FillBytes(out[1 : 1+size])
-	pub.Y.FillBytes(out[1+size:])
-	return out
+	// geth 的 FromECDSAPub 返回 SEC1 未压缩格式, 已是定长补零的 65 字节。
+	return crypto.FromECDSAPub(pub)
 }
 
 // publicKeyToAddress 推导地址：

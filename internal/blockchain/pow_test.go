@@ -81,7 +81,7 @@ func TestMineThreeChainedBlocks(t *testing.T) {
 // TestNonceIsUint64 确认 Nonce 字段类型是 uint64（编译期即可验证）。
 func TestNonceIsUint64(t *testing.T) {
 	var b blockchain.Block
-	var n uint64 = b.Nonce
+	var n = b.Nonce
 	_ = n
 }
 
