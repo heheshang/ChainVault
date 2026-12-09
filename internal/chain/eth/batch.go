@@ -196,12 +196,12 @@ type AddressFailure struct {
 }
 
 // Error 实现 error。
-func (f AddressFailure) Error() string {
+func (f *AddressFailure) Error() string {
 	return fmt.Sprintf("%s: %v", f.Address, f.Err)
 }
 
 // Unwrap 暴露底层错误，让 errors.Is / errors.As 能继续匹配。
-func (f AddressFailure) Unwrap() error { return f.Err }
+func (f *AddressFailure) Unwrap() error { return f.Err }
 
 // BalanceError 汇总一批余额查询里的【元素级】失败。
 //
