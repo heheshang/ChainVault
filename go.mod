@@ -5,7 +5,9 @@ go 1.27.1
 require (
 	github.com/ethereum/go-ethereum v1.17.11
 	github.com/joho/godotenv v1.5.1
+	go.uber.org/goleak v1.3.0
 	golang.org/x/crypto v0.57.0
+	golang.org/x/time v0.16.0
 )
 
 require (
@@ -34,5 +36,4 @@ require (
 	golang.org/x/net v0.59.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
-	golang.org/x/time v0.16.0 // indirect
 )
