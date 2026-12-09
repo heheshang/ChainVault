@@ -54,7 +54,7 @@ POSTGRES_PORT ?= 5433
 REDIS_PORT ?= 6379
 GETH_HTTP_PORT ?= 8545
 
-.PHONY: help env up down down-v ps logs test test-race cover lint fmt vet run migrate migrate-down accounts rpc verify
+.PHONY: help env up down down-v ps logs test test-race test-it cover lint fmt vet run run-indexer migrate migrate-down accounts rpc verify
 
 ## help: 列出所有可用目标
 help:
@@ -142,15 +142,25 @@ vet:
 run:
 	go run ./cmd/monitor
 
+## run-indexer: 运行区块索引器(T6.2)
+run-indexer:
+	go run ./cmd/indexer
+
+## test-it: 跑集成测试(需要 make up 起的 postgres 与 geth)
+test-it:
+	go test -tags integration ./internal/... -count=1
+
 ## migrate: 执行数据库迁移(需要 golang-migrate)
 migrate:
 	@if [ "$(MIGRATE)" = "migrate" ]; then \
-		echo "❌ 未找到 migrate 命令"; \
-		echo "   安装: brew install golang-migrate/migrate"; \
-		echo "   或用 docker: docker run --rm -v $$(pwd)/migrations:/migrations migrate/migrate -path /migrations -database '$(DATABASE_URL)' up"; \
-		exit 1; \
+		if command -v docker >/dev/null 2>&1; then \
+			docker run --rm --network host -v "$(ROOT_DIR)/migrations:/migrations" migrate/migrate -path /migrations -database "$(DATABASE_URL)" up; \
+		else \
+			echo "❌ 未找到 migrate 命令, 且未安装 docker"; exit 1; \
+		fi; \
+	else \
+		$(MIGRATE) -path migrations -database "$(DATABASE_URL)" up; \
 	fi
-	$(MIGRATE) -path migrations -database "$(DATABASE_URL)" up
 
 ## migrate-down: 回滚一次数据库迁移
 migrate-down:

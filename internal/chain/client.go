@@ -128,6 +128,12 @@ type Transfer struct {
 	TxHash Hash
 	// Block 是包含这笔转账的区块高度。
 	Block uint64
+	// LogIndex 是该日志在区块内的下标。
+	//
+	// 与 TxHash 一起构成【唯一键】(tx_hash, log_index)：
+	// 一笔交易可以发出多条 Transfer 日志（批量转账、合约内部循环），
+	// 只按 tx_hash 去重会把它们压成一条，金额直接少算。
+	LogIndex uint32
 }
 
 // TransferQuery 是一次转账查询（拉取或订阅）的筛选条件。
