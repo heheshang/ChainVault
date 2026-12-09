@@ -125,8 +125,14 @@ func (a *rpcBatchCaller) BatchCallContext(ctx context.Context, elems []*BatchEle
 		}
 		return err
 	}
+	// rpcElems 与 rpcIdx 一一对应：rpcIdx[k] 是 rpcElems[k] 在 elems 里的下标。
+	//
+	// 这层映射必须显式记下来，不能用 elems 的下标直接索引 rpcElems：
+	// 跳过 nil 之后两个下标的起点就错开了，结果会整体前移，
+	// 于是 A 的余额被写进 B 的元素里 —— 不报错，只是账目全错。
 	rpcElems := make([]*rpc.BatchElem, 0, len(elems))
-	for _, e := range elems {
+	rpcIdx := make([]int, 0, len(elems))
+	for i, e := range elems {
 		if e == nil {
 			continue
 		}
@@ -134,19 +140,29 @@ func (a *rpcBatchCaller) BatchCallContext(ctx context.Context, elems []*BatchEle
 			Method: e.Method,
 			Params: e.Params,
 		})
+		rpcIdx = append(rpcIdx, i)
 	}
+
+	// 全是 nil 元素时没有请求可发，直接成功。
+	// （不这么写的话 rpc 层空批次返回 nil，下面的搬运循环也不会执行，
+	// 但显式返回能让意图更好读。）
+	if len(rpcElems) == 0 {
+		return nil
+	}
+
 	err := a.client.BatchCallContext(ctx, rpcElems)
+
 	// 逐个搬回结果：这里必须一一对应，漏一个就等于把失败当成功。
-	for i, e := range elems {
-		if e == nil {
-			continue
+	for k, r := range rpcElems {
+		e := elems[rpcIdx[k]]
+		e.Result = r.Result
+		e.Err = r.Err
+		if err != nil && e.Err == nil {
+			// 兜底：整批失败时每个元素都必须带上错误。
+			// rpc 层正常情况下已经填过，但 BatchCaller 是接口，
+			// 别的实现可能没填 —— 这里不能把"不知道"当成"成功"。
+			e.Err = err
 		}
-		if i < len(rpcElems) {
-			e.Result = rpcElems[i].Result
-			e.Err = rpcElems[i].Err
-			continue
-		}
-		e.Err = err
 	}
 	return err
 }
