@@ -233,7 +233,13 @@ type Batch struct {
 	Transfers map[uint64][]chain.Transfer
 	// ScannedBlock 是本批次写完后的新游标（= 本批次最高块高）。
 	ScannedBlock uint64
-	// ConfirmedBlock 是新的确认游标。0 表示不推进确认游标。
+	// ConfirmedBlock 是新的确认游标（T6.3）。
+	//
+	// 它是「在 ScannedBlock 这个时刻，多少个块已经有足够深度、不会再被重组」。
+	// 必须总是随批次一起写：如果 0 表示「不推进」，那么一个低于已确认值的
+	// GREATEST 是安全的；但如果 confirmed_block 从不写入，它就永远停在 0，
+	// 双游标等于没有。扫描器每次都会算出一个值（ConfirmedLag=0 时等于
+	// ScannedBlock），所以这里的 0 只在「分片刚开始、第一块就是 0」时出现。
 	ConfirmedBlock uint64
 }
 
@@ -428,6 +434,106 @@ func (s *Store) HasBlock(ctx context.Context, number uint64) (bool, error) {
 		return false, fmt.Errorf("store: has block %d: %w", number, err)
 	}
 	return ok, nil
+}
+
+// BlockHash 返回库里某高度区块的哈希。第二个返回值为 false 表示没有该行。
+//
+// 用途是重组检测（T6.3）：链上同高度的哈希与库里的不一致，
+// 就说明我们扫过的那条链已经不是当前这条链了。
+// 返回 (hash, false, nil) 而不是错误，是因为「没有这一行」在回溯分叉点时
+// 是正常的边界情况（数据从 StartBlock 开始，StartBlock-1 本来就没有行）。
+func (s *Store) BlockHash(ctx context.Context, number uint64) (chain.Hash, bool, error) {
+	var h string
+	const q = `SELECT hash FROM blocks WHERE number = $1`
+	err := s.pool.QueryRow(ctx, q, int64(number)).Scan(&h)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("store: block hash %d: %w", number, err)
+	}
+	return chain.Hash(h), true, nil
+}
+
+// RollbackResult 是一次回滚的可观测结果（日志与测试用）。
+type RollbackResult struct {
+	// Blocks 是被删除的 blocks 行数（= 被孤立掉的区块数）。
+	Blocks int64
+	// Transfers 是被删除的 transfers 行数。
+	Transfers int64
+	// Scanned / Confirmed 是回滚后的游标值。
+	Scanned   uint64
+	Confirmed uint64
+}
+
+// RollbackTo 在【一个事务】里删掉 forkPoint 之上的所有数据并把游标退回去（T6.3）。
+//
+// # 为什么删到分叉点而不是「重扫时覆盖」
+//
+// 重组后，分叉点之上的旧块与旧孤块上的转账都是【错的】：
+// 旧块可能永远不会再出现在链上，旧转账可能属于一笔被替换掉的交易。
+// 若不删，重扫只能靠 ON CONFLICT DO NOTHING 覆盖同高度同哈希的行，
+// 而孤块上的转账（交易哈希不同）会作为幽灵数据永久留下。
+//
+// # 为什么 blocks 用 number > forkPoint 而不是逐个删孤块
+//
+// 链是线性的：共同祖先之下都有效，之上全都是孤块。所以
+// `DELETE FROM blocks WHERE number > forkPoint` 恰好等于「删孤块、留祖先」，
+// 不需要也不应该逐个判断哪一行才是孤块。
+//
+// # 深度上限由调用方负责
+//
+// 本方法不检查 forkPoint 有多远：调用方（indexer.Scanner）已经用
+// MaxRollbackDepth 确认过这次回滚是合理的。把上限放在调用方，
+// 是因为「多深算异常」是策略，而「怎么删」是存储实现。
+func (s *Store) RollbackTo(ctx context.Context, shard string, forkPoint uint64) (RollbackResult, error) {
+	if shard == "" {
+		shard = DefaultShard
+	}
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("store: begin rollback tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+
+	var res RollbackResult
+
+	// 先删子表再删父表：transfers.block_number 有指向 blocks 的外键。
+	tag, err := tx.Exec(ctx, `DELETE FROM transfers WHERE block_number > $1`, int64(forkPoint))
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("store: rollback transfers above %d: %w", forkPoint, err)
+	}
+	res.Transfers = tag.RowsAffected()
+
+	tag, err = tx.Exec(ctx, `DELETE FROM blocks WHERE number > $1`, int64(forkPoint))
+	if err != nil {
+		return RollbackResult{}, fmt.Errorf("store: rollback blocks above %d: %w", forkPoint, err)
+	}
+	res.Blocks = tag.RowsAffected()
+
+	// 游标回退：LEAST 而不是直接赋值，避免 confirmed_block 已经被更低的批次
+	// 拉到比 forkPoint 更小时反被抬高。行一定存在（调用方只在游标存在时回滚），
+	// 但仍用 UPDATE 而不是 upsert：不存在就报错，比凭空建一行更诚实。
+	const q = `UPDATE scan_cursor
+	           SET scanned_block = LEAST(scanned_block, $2),
+	               confirmed_block = LEAST(confirmed_block, $2),
+	               updated_at = now()
+	           WHERE shard = $1
+	           RETURNING scanned_block, confirmed_block`
+	var scanned, confirmed int64
+	if err := tx.QueryRow(ctx, q, shard, int64(forkPoint)).Scan(&scanned, &confirmed); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RollbackResult{}, fmt.Errorf("%w: shard %q", ErrCursorNotInitialized, shard)
+		}
+		return RollbackResult{}, fmt.Errorf("store: rollback cursor %q to %d: %w", shard, forkPoint, err)
+	}
+	res.Scanned = uint64(scanned)
+	res.Confirmed = uint64(confirmed)
+
+	if err := tx.Commit(ctx); err != nil {
+		return RollbackResult{}, fmt.Errorf("store: commit rollback: %w", err)
+	}
+	return res, nil
 }
 
 // DuplicateKeyCount 返回 transfers 里按主键分组后出现多次的组数。

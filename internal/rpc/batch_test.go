@@ -39,9 +39,6 @@ type batchServer struct {
 	// requestCount 记录收到的批量请求数。
 	requestCount atomic.Int64
 
-	// singleCount 记录收到的单条请求数。
-	singleCount atomic.Int64
-
 	// failFirstN 让前 N 次批量请求返回 503。
 	failFirstN int
 }
@@ -372,7 +369,7 @@ func TestBatchCallContextRejectsOversizedResponse(t *testing.T) {
 		for i := range blob {
 			blob[i] = 'x'
 		}
-		fmt.Fprintf(w, `[{"jsonrpc":"2.0","id":1,"result":"%s"}]`, blob)
+		_, _ = fmt.Fprintf(w, `[{"jsonrpc":"2.0","id":1,"result":"%s"}]`, blob)
 	}))
 	t.Cleanup(big.Close)
 

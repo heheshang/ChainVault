@@ -305,6 +305,9 @@ func TestFetch_LogsCallsAreChunkedNotPerBlock(t *testing.T) {
 	}
 	// 区块头是逐块读的（eth_getBlockByNumber 没有区间形式），
 	// 但它们是并发执行的，且调用了 1000 次 —— 与日志请求数量级不同。
+	//
+	// 本例只有一批、且库是空的：空库没有「我们扫过的链」可比，
+	// 重组检测（T6.3）一次都不发生，所以这里恰好是 head+1。
 	if src.blockCalls != head+1 {
 		t.Fatalf("eth_getBlockByNumber 调用次数 = %d, 期望 %d", src.blockCalls, head+1)
 	}
@@ -358,8 +361,12 @@ func TestFetchBlocks_FallbackWithoutBatchSource(t *testing.T) {
 		t.Fatalf("游标 = %d, 期望 500", cursor.ScannedBlock)
 	}
 	// 退化路径必须是逐块调用（这正是"慢"的代价，也是它存在的理由）。
-	if base.blockCalls != 501 {
-		t.Fatalf("blockCalls = %d, 期望 501（逐块）", base.blockCalls)
+	//
+	// 503 = 501 次逐块读取 + 2 次重组检测：Run 先扫一批 0..500，
+	// 再打一批时游标已存在，每批开始前读一次「游标所指的块」比哈希
+	// （T6.3）。它是每批一次的固定开销，不是逐块读取。
+	if base.blockCalls != 503 {
+		t.Fatalf("blockCalls = %d, 期望 503（501 逐块 + 2 次重组检测）", base.blockCalls)
 	}
 }
 

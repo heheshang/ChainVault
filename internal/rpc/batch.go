@@ -225,7 +225,7 @@ func (c *Client) attemptBatch(ctx context.Context, body []byte, indexByID map[in
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := readLimited(resp.Body, c.cfg.MaxResponseBytes)
 	if err != nil {

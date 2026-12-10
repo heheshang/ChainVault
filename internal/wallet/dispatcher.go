@@ -3,14 +3,12 @@ package wallet
 
 import (
 	"context"
-	"sync"
 )
 
 // Dispatcher 单地址串行派发器：队列 + 单 worker。
 type Dispatcher struct {
 	queue chan func()
 	done  chan struct{}
-	mu    sync.Mutex
 }
 
 // NewDispatcher 创建派发器，启动单 worker。

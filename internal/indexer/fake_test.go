@@ -37,9 +37,8 @@ type fakeSource struct {
 	logsErr  error
 
 	// calls 记录调用次数，用于断言「并发形状」（例如日志请求次数）。
-	logsCalls    int
-	blockCalls   int
-	pendingBlock int
+	logsCalls  int
+	blockCalls int
 }
 
 func newFakeSource(head uint64) *fakeSource {
@@ -139,14 +138,26 @@ func (f *fakeSource) Transfers(ctx context.Context, q chain.TransferQuery) ([]ch
 	return out, nil
 }
 
-// makeBlock 造一个确定性的区块头：哈希由高度（与 forkSalt）决定。
+// makeBlock 造一个确定性的区块头：哈希只由高度决定（fork 前的链）。
 func (f *fakeSource) makeBlock(n uint64) chain.Block {
-	blk := chain.Block{
-		Number: n,
-		Hash:   hashOf(fmt.Sprintf("h-%d-%d", n, f.forkSalt)),
+	return f.blockAt(n)
+}
+
+// blockAt 造当前链上第 n 块（考虑 fork）：>= forkAt 的高度用 forkSalt 派生。
+//
+// 关键：分叉点【以下】的哈希必须保持与 fork 前完全一致，否则「重组」
+// 就变成了「整条链换掉」，分叉点永远找不到 —— 那不是重组。
+func (f *fakeSource) blockAt(n uint64) chain.Block {
+	hashAt := func(h uint64) chain.Hash {
+		salt := uint64(0)
+		if f.forkAt != 0 && h >= f.forkAt {
+			salt = f.forkSalt
+		}
+		return hashOf(fmt.Sprintf("h-%d-%d", h, salt))
 	}
+	blk := chain.Block{Number: n, Hash: hashAt(n)}
 	if n > 0 {
-		blk.ParentHash = hashOf(fmt.Sprintf("h-%d-%d", n-1, f.forkSalt))
+		blk.ParentHash = hashAt(n - 1)
 	} else {
 		blk.ParentHash = hashOf("genesis-parent")
 	}
@@ -154,21 +165,15 @@ func (f *fakeSource) makeBlock(n uint64) chain.Block {
 	return blk
 }
 
-// applyFork 把 >= forkAt 的区块换成 fork 后的哈希（只影响哈希链，不影响数据）。
+// applyFork 返回当前链上第 b.Number 块的有效版本。
+//
+// 只有在 fork 生效且 b 位于分叉点之上时才改写；否则原样返回 ——
+// 这样测试往 blocks 里塞的「篡改过的块」不会被悄悄覆盖。
 func (f *fakeSource) applyFork(b chain.Block) chain.Block {
 	if f.forkAt == 0 || b.Number < f.forkAt {
 		return b
 	}
-	salt := f.forkSalt
-	b.Hash = hashOf(fmt.Sprintf("h-%d-%d", b.Number, salt))
-	if b.Number > 0 {
-		if b.Number-1 >= f.forkAt {
-			b.ParentHash = hashOf(fmt.Sprintf("h-%d-%d", b.Number-1, salt))
-		} else {
-			b.ParentHash = hashOf(fmt.Sprintf("h-%d-%d", b.Number-1, f.forkSalt))
-		}
-	}
-	return b
+	return f.blockAt(b.Number)
 }
 
 // ============================================================
@@ -195,12 +200,16 @@ type memStore struct {
 
 	// applyErr 注入「事务失败」（模拟 DB 错误）。
 	applyErr error
+	// rollbackErr 注入「回滚事务失败」（T6.3：回滚也必须原子）。
+	rollbackErr error
 	// failAfterWrite 为 true 时，模拟「数据已写、事务未提交就失败」：
 	// 内部状态不被修改，applyErr 被返回。
 	failAfterWrite bool
 
 	// applies 记录成功提交的批次数。
 	applies int
+	// rollbacks 记录成功提交的回滚次数。
+	rollbacks int
 }
 
 func newMemStore() *memStore {
@@ -227,6 +236,61 @@ func (m *memStore) HasBlock(ctx context.Context, number uint64) (bool, error) {
 	defer m.mu.Unlock()
 	_, ok := m.blockSet[number]
 	return ok, nil
+}
+
+// BlockHash 返回库里的区块哈希（T6.3 重组检测用）。
+func (m *memStore) BlockHash(ctx context.Context, number uint64) (chain.Hash, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.blockSet[number]
+	if !ok {
+		return "", false, nil
+	}
+	return b.Hash, true, nil
+}
+
+// RollbackTo 复刻 store.Store.RollbackTo 的事务语义（T6.3）：
+//
+//	删掉 forkPoint 之上的 blocks 与 transfers，游标退回 forkPoint，三者一起生效。
+//
+// rollbackErr 非 nil 时整个操作失败且不留痕迹（模拟真 PG 的 ROLLBACK）。
+func (m *memStore) RollbackTo(ctx context.Context, shard string, forkPoint uint64) (store.RollbackResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.rollbackErr != nil {
+		return store.RollbackResult{}, m.rollbackErr
+	}
+
+	var res store.RollbackResult
+	for n := range m.blockSet {
+		if n > forkPoint {
+			delete(m.blockSet, n)
+			res.Blocks++
+		}
+	}
+	for key, t := range m.transferSet {
+		if t.Block > forkPoint {
+			delete(m.transferSet, key)
+			res.Transfers++
+		}
+	}
+
+	c, ok := m.cursor[shard]
+	if !ok {
+		return store.RollbackResult{}, store.ErrCursorNotInitialized
+	}
+	if c.ScannedBlock > forkPoint {
+		c.ScannedBlock = forkPoint
+	}
+	if c.ConfirmedBlock > forkPoint {
+		c.ConfirmedBlock = forkPoint
+	}
+	m.cursor[shard] = c
+	res.Scanned = c.ScannedBlock
+	res.Confirmed = c.ConfirmedBlock
+	m.rollbacks++
+	return res, nil
 }
 
 // reset 清空数据与游标（等价于 TRUNCATE transfers, blocks, scan_cursor）。

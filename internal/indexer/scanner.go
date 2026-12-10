@@ -75,7 +75,6 @@
 // 于是每一批的并发形状是「批内 N 个 worker 各拉一个 chunk」，
 // 并发度 = N，请求总数 ≈ 2 万批 × (1 + 块数/ChunkSize) ≈ 2 万 × 6，
 // 而不是 2000 万次。
-// 而不是 2000 万次。
 //
 // 再说「不被限流打死」这半句。限流来自三处，处理方式各不相同：
 //
@@ -97,6 +96,37 @@
 // 一句话总结：并发度控制同时在飞的 chunk 数（CPU/内存友好），
 // 令牌桶控制每秒请求数（节点友好），两者必须分开可配，
 // 因为它们约束的是不同的资源。
+//
+// # 重组与双游标（T6.3）
+//
+// 每个批次开始前做一次「游标所指的块还是不是当前链上的块」的检查
+// （哈希比较，见 scanForReorg）。不一致就回滚到分叉点：
+// 一个事务里删掉分叉点之上的 blocks/transfers，并把两个游标退回去，
+// 然后从分叉点之后重扫。回滚深度有上限（默认 64），超限报错而不是删数据。
+//
+// 为什么不看「最新块」：链头一直在前进，最新块与库里的块永远不同，
+// 用它判断等于每次都判定重组；而只比较高度，会把「同高度、不同内容」
+// 的重组完全漏掉。哈希是身份，高度只是位置。
+//
+// # 自问（文档原题）：为什么「告警看确认位、报表看扫描位」是合理的分工？
+//
+// 两个游标的差别是【问责对象】，不是精度：
+//
+//	scanned_block    已经写进库的最高块。它回答「我有什么数据」。
+//	confirmed_block  scanned_block 减 N（N ≈ finality 距离）。它回答「我敢为哪些数据负责」。
+//
+// 报表看扫描位：报表的价值在于完整。少一块就少一块的统计，
+// 而一块被重组掉的数据在下一份报表里自然会被修正 —— 报表是快照，
+// 不是承诺。用确认位做报表等于永远少 N 块，还得解释「为什么总数差一点」。
+//
+// 告警看确认位：告警是【对外承诺】。一条告警发出去就有人去行动
+// （冻结、转账、打电话），撤回一条已经行动的告警代价极大；
+// 而基于孤块发的告警 100% 是误报。落后 N 块换来的是「发出去的不会错」，
+// 这是告警唯一重要的性质。
+//
+// 反过来分工就糟了：报表用确认位 → 永远不完整、还要维护两套口径；
+// 告警用扫描位 → 每次小重组都发一批假告警再撤回，
+// 运维会很快学会忽略告警（比误报更糟的后果）。
 package indexer
 
 import (
@@ -106,6 +136,7 @@ import (
 	"log/slog"
 	"sync"
 
+	"github.com/kiven/chain/vault/internal/apperr"
 	"github.com/kiven/chain/vault/internal/chain"
 	"github.com/kiven/chain/vault/internal/store"
 )
@@ -146,8 +177,8 @@ type BatchSource interface {
 
 // CursorStore 是扫描器需要的存储能力。
 //
-// 只有三个方法，其中 ApplyBatch 是唯一写入口 —— 这就是「同事务」在类型层面的
-// 强制：扫描器根本没有「单独写游标」的函数可调。
+// 只有四个方法，其中 ApplyBatch 与 RollbackTo 是仅有的两个写入口 ——
+// 这就是「同事务」在类型层面的强制：扫描器根本没有「单独写游标」的函数可调。
 type CursorStore interface {
 	// LoadCursor 读取游标。行不存在时返回 Exists=false 与 nil error。
 	LoadCursor(ctx context.Context, shard string) (store.Cursor, error)
@@ -155,8 +186,13 @@ type CursorStore interface {
 	//
 	// 只用于启动自检：游标与数据必须互相印证（见 ErrCursorWithoutData）。
 	HasBlock(ctx context.Context, number uint64) (bool, error)
+	// BlockHash 返回库里某高度区块的哈希（T6.3 重组检测）。
+	// 第二个返回值为 false 表示库里没有该行。
+	BlockHash(ctx context.Context, number uint64) (chain.Hash, bool, error)
 	// ApplyBatch 在一个事务里写数据并推进游标。
 	ApplyBatch(ctx context.Context, b store.Batch) error
+	// RollbackTo 在一个事务里删掉 forkPoint 之上的数据并把游标退回去（T6.3）。
+	RollbackTo(ctx context.Context, shard string, forkPoint uint64) (store.RollbackResult, error)
 }
 
 // ============================================================
@@ -178,6 +214,14 @@ const (
 
 	// DefaultConcurrency 是同时在飞的 chunk 数。
 	DefaultConcurrency = 4
+
+	// DefaultMaxRollbackDepth 是单次重组回滚的深度上限（T6.3）。
+	//
+	// 64 块 ≈ 以太坊 PoS 的 finality 距离量级，也是「正常重组」与
+	// 「库被人换掉了」的分界线：超过 64 的「重组」更可能是换了条链、
+	// 换了节点、或者库里的数据根本不是这条链的。
+	// 没有上限时一次误判就能删掉半张表。
+	DefaultMaxRollbackDepth = 64
 )
 
 // Config 是扫描器配置。零值全部回退到默认值。
@@ -206,9 +250,22 @@ type Config struct {
 
 	// ConfirmedLag 是 confirmed_block 落后于 scanned_block 的块数（T6.3 双游标）。
 	//
-	// 默认 0（不落后）：T6.2 只要求 scanned_block 正确，
-	// 确认游标的语义与重组回滚在 T6.3 里补齐。
+	// 默认 0（不落后）：这样 T6.2 的「游标 == 链头」断言仍然成立，
+	// 而 confirmed_block 也仍然被真正写入（等于 scanned_block），
+	// 双游标不是摆设。生产环境应当填一个接近 finality 距离的值（如 64）：
+	//
+	//	scanned_block    = 已入库的最高块   → 报表、对账、数据完整性
+	//	confirmed_block  = 已确认的最高块   → 告警、对外承诺、已到账判定
+	//
+	// 理由见 scanForReorg 的注释与文件头自问。
 	ConfirmedLag uint64
+
+	// MaxRollbackDepth 是单次重组回滚允许的最大深度，默认 64。
+	//
+	// 分叉点比这更深时扫描器不会回滚，而是返回 ErrReorgTooDeep：
+	// 深到这种程度多半不是重组，而是「连错了链 / 库是别的链的数据」，
+	// 自动删数据只会把错误变成不可恢复的损失。
+	MaxRollbackDepth uint64
 
 	// Filter 是转账筛选条件（代币列表、最小金额等）。
 	// FromBlock / ToBlock 由扫描器自己按区间填，调用方填了也会被覆盖。
@@ -238,6 +295,9 @@ func (c Config) withDefaults() Config {
 	if c.Concurrency <= 0 {
 		c.Concurrency = DefaultConcurrency
 	}
+	if c.MaxRollbackDepth == 0 {
+		c.MaxRollbackDepth = DefaultMaxRollbackDepth
+	}
 	// 并发不起过批内 chunk 数是没有意义的：多出来的 worker 无事可做。
 	if chunks := max(c.BatchSize/c.ChunkSize, 1); uint64(c.Concurrency) > chunks {
 		c.Concurrency = int(chunks)
@@ -259,6 +319,10 @@ type Stats struct {
 	Transfers int64
 	// LastScanned 是最近一批的结束块高。
 	LastScanned uint64
+	// Reorgs 是检测并处理成功的重组次数。
+	Reorgs int64
+	// RolledBackBlocks 是被回滚删掉的区块行数（累计）。
+	RolledBackBlocks int64
 }
 
 // Scanner 是区块扫描器。零值不可用，用 New。
@@ -302,9 +366,9 @@ var (
 
 	// ErrChainDiscontinuity 表示批次内区块的 parent_hash 对不上。
 	//
-	// T6.2 只做检测与报错；真正的回滚重扫在 T6.3 实现。
-	// 这里必须报错而不是继续写：写进一个父哈希接不上的区块，
-	// 会让后续所有重组检测失效，而且错得静悄悄。
+	// 批次内部的不连续是「节点回了一批不自洽的数据」或「区间取错」，
+	// 不属于重组（重组发生在批次之间），所以它仍然直接报错。
+	// 批次之间与分叉点的检测在 scanForReorg，那里的处理是回滚重扫。
 	ErrChainDiscontinuity = errors.New("indexer: block chain discontinuity")
 
 	// ErrMissingBlock 表示日志引用了本批次没有拉到的区块。
@@ -325,6 +389,13 @@ var (
 	//   重置游标：DELETE FROM scan_cursor WHERE shard = '...'
 	//   或连数据一起清：TRUNCATE transfers, blocks, scan_cursor
 	ErrCursorWithoutData = errors.New("indexer: cursor points past existing data")
+
+	// ErrReorgTooDeep 表示检测到的分叉点比 MaxRollbackDepth 更深。
+	//
+	// 这时【不】自动回滚：深到这种程度多半不是重组，而是换了链 / 换了节点 /
+	// 库里的数据根本不是这条链的。自动删数据会把「配置错误」变成
+	// 「不可恢复的数据损失」。正确动作是人工确认后用 RollbackTo 显式重置。
+	ErrReorgTooDeep = errors.New("indexer: reorg deeper than max rollback depth")
 )
 
 // ============================================================
@@ -414,6 +485,33 @@ func (s *Scanner) ScanBatch(ctx context.Context) (advanced bool, next uint64, er
 	if err != nil {
 		return false, 0, err
 	}
+
+	head, err := s.src.Head(ctx)
+	if err != nil {
+		return false, 0, fmt.Errorf("indexer: head: %w", err)
+	}
+
+	// 重组检测（T6.3）必须在「决定从哪开始」之前：
+	// 游标本身可能在撒谎（它指向的块已经不是当前链上的块了），
+	// 先相信游标再检测，就会先扫一段错的区间再回头。
+	//
+	// 只在已有游标时检测：空库没有「我们扫过的链」可比。
+	if cursor.Exists {
+		rolled, err := s.scanForReorg(ctx, cursor, head)
+		if err != nil {
+			return false, 0, err
+		}
+		if rolled {
+			// 回滚已经改了库里的游标：重新读，从分叉点之后重扫。
+			// 不复用上面的 cursor，是为了让「游标只有一个权威来源（数据库）」
+			// 这条不变量在代码里也成立，而不是靠内存里的副本。
+			cursor, err = s.dst.LoadCursor(ctx, s.cfg.Shard)
+			if err != nil {
+				return false, 0, err
+			}
+		}
+	}
+
 	from := cursor.ScannedBlock + 1
 	if !cursor.Exists {
 		// 还没有游标行 = 这个分片从没扫过任何东西。起点是 StartBlock，
@@ -425,10 +523,6 @@ func (s *Scanner) ScanBatch(ctx context.Context) (advanced bool, next uint64, er
 		from = s.cfg.StartBlock
 	}
 
-	head, err := s.src.Head(ctx)
-	if err != nil {
-		return false, 0, fmt.Errorf("indexer: head: %w", err)
-	}
 	if from > head {
 		return false, from, nil
 	}
@@ -474,6 +568,137 @@ func (s *Scanner) confirmedFor(scanned uint64) uint64 {
 		return 0
 	}
 	return scanned - s.cfg.ConfirmedLag
+}
+
+// ============================================================
+// 重组处理（T6.3）
+// ============================================================
+
+// scanForReorg 检查游标所指的区块是否仍在当前链上，必要时回滚到分叉点。
+//
+// 返回 rolled=true 表示发生了回滚（调用方应重新读游标再扫描）。
+//
+// # 怎么判定「重组了」
+//
+// 唯一可靠的判据是哈希：读取库里的最高块 N（blocks.hash），
+// 再向节点要同高度的区块头，比较两者的 hash。
+//
+//   - 相等   → 没有重组（至少 N 这一块没变）。
+//   - 不等   → N 已经被替换，向后回溯，找到第一个哈希仍然一致的高度 F。
+//   - 节点在 N 上返回「区块不存在」→ 链比库短（最常见于 dev 链被 reset /
+//     debug_setHead 回退），同样按「N 已被替换」处理。
+//
+// 为什么不看「最新块」：链头一直在前进，最新块与库里的块永远不同，
+// 用「最新块」判断等于每次都判定重组；而只看高度（scanned >= head）
+// 会把「同高度但内容不同」的重组完全漏掉。哈希才是身份，高度只是位置。
+//
+// # 为什么不检查 parent_hash 链，而是逐高度比 hash
+//
+// 等价但更省：parent_hash 匹配只能说明「相邻两块相接」，而逐高度比 hash
+// 一旦在 F 处相等，就说明 F 及其以下整段都相同（同一高度同一哈希即同一块，
+// 它的祖先也就必然相同）。所以回溯到第一个相等的块就可以停下。
+//
+// # 分叉点的边界
+//
+// 回溯到 from 之前就停了（库里从 StartBlock 开始，StartBlock-1 没有行）。
+// 这时分叉点取 0 会让「回滚」删掉整个库 —— 所以分叉点至少是
+// 「库里最低的那一块 - 1」，实现上从 N 向下找，遇到没有行的块就把
+// 它作为分叉点（它的上一行也不存在，删它之上不会有越界删除）。
+func (s *Scanner) scanForReorg(ctx context.Context, cursor store.Cursor, head uint64) (rolled bool, err error) {
+	tip := cursor.ScannedBlock
+	if !cursor.Exists {
+		return false, nil
+	}
+
+	// 快速路径：库里最高块的哈希与节点一致 → 没有重组，一次 RPC 都不用多发。
+	// （节点头部读取本身就是一次 RPC，无法避免。）
+	onChain, _, err := s.dst.BlockHash(ctx, tip)
+	if err != nil {
+		return false, err
+	}
+	blk, headErr := s.src.BlockByNumber(ctx, tip)
+	if headErr == nil && onChain == blk.Hash.Normalized() {
+		return false, nil
+	}
+	if headErr != nil && isNodeFailure(headErr) {
+		// 节点故障不是重组：真正的重组表现为「块被换掉 / 不存在」，
+		// 而不是「节点暂时答不上来」。把它当成重组会触发一次没有依据的回滚，
+		// 所以这里原样返回错误，让调用方退避重试。
+		return false, fmt.Errorf("indexer: reorg check at %d: %w", tip, headErr)
+	}
+
+	// 链比库短（节点已回退到 head < tip）：tip 之上全都是孤块。
+	// 回溯的上界从 tip 收紧到 head，避免为已知不存在的块逐个发请求。
+	top := tip
+	if headErr != nil && head < top {
+		top = head
+	}
+
+	// 回溯：从 top 向下，找到第一个「库里与节点一致」的高度。
+	forkPoint := uint64(0)
+	found := false
+	for n := top; ; n-- {
+		stored, ok, err := s.dst.BlockHash(ctx, n)
+		if err != nil {
+			return false, err
+		}
+		if !ok {
+			// 库里没有这一行：分叉点是它的下方。
+			forkPoint = n
+			found = true
+			break
+		}
+		blk, err := s.src.BlockByNumber(ctx, n)
+		if err != nil {
+			// 节点上没有这一块（被回退掉了）或节点故障：
+			// 都按「这一块已不在链上」处理，继续向下找。
+			if n == 0 {
+				break
+			}
+			continue
+		}
+		if stored == blk.Hash.Normalized() {
+			forkPoint = n
+			found = true
+			break
+		}
+		if n == 0 {
+			break
+		}
+	}
+	if !found {
+		// 连创世块都对不上：这不是「重组」，是库与链根本不是一条链。
+		return false, fmt.Errorf("%w: no common ancestor up to genesis", ErrReorgTooDeep)
+	}
+
+	// 分叉点就在游标处 → 最高块没变（刚才的快速路径已经覆盖），到这里说明
+	// 至少有一块被替换。回滚深度 = tip - forkPoint。
+	depth := tip - forkPoint
+	if depth == 0 {
+		return false, nil
+	}
+	if depth > s.cfg.MaxRollbackDepth {
+		return false, fmt.Errorf("%w: fork point %d is %d blocks below scanned %d (max %d)",
+			ErrReorgTooDeep, forkPoint, depth, tip, s.cfg.MaxRollbackDepth)
+	}
+
+	res, err := s.dst.RollbackTo(ctx, s.cfg.Shard, forkPoint)
+	if err != nil {
+		return false, err
+	}
+
+	s.addReorgStats(int64(res.Blocks))
+	s.logInfo("indexer: reorg rolled back",
+		"fork_point", forkPoint,
+		"rolled_back_blocks", res.Blocks,
+		"rolled_back_transfers", res.Transfers,
+		"scanned_before", tip,
+		"scanned_after", res.Scanned,
+		"confirmed_after", res.Confirmed,
+		"rescan_from", forkPoint+1,
+		"rescan_to", tip,
+	)
+	return true, nil
 }
 
 // ============================================================
@@ -749,6 +974,29 @@ func (s *Scanner) addStats(batches, blocks, transfers int64, lastScanned uint64)
 	if lastScanned > s.stats.LastScanned {
 		s.stats.LastScanned = lastScanned
 	}
+}
+
+// isNodeFailure 判断区块头读取错误是不是「节点/网络暂时不可用」。
+//
+// 这与「块不存在」必须分开：后者是重组的证据，前者不是。
+// 分类走 apperr（仓库里唯一允许看错误文本的地方），本函数只看分类结果。
+func isNodeFailure(err error) bool {
+	kind, ok := apperr.KindOf(err)
+	if !ok {
+		return false
+	}
+	return kind == apperr.KindNodeUnavailable
+}
+
+// addReorgStats 累加重组统计（并发安全）。
+func (s *Scanner) addReorgStats(rolledBackBlocks int64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stats.Reorgs++
+	s.stats.RolledBackBlocks += rolledBackBlocks
 }
 
 func (s *Scanner) logInfo(msg string, args ...any) {
