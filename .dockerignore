@@ -1,0 +1,31 @@
+> 用于 CI 的构建忽略文件：只保留编译所需内容。
+> 任何密钥、本地数据、测试产物都不应进入构建上下文。
+
+# 版本控制与 CI
+.git
+.github
+.gitignore
+
+# 本地环境与密钥（绝不进入镜像）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 构建产物
+/bin
+/dist
+*.exe
+eth.test
+
+# 测试与覆盖率
+coverage.out
+coverage.html
+
+# 文档与编辑器
+docs
+.cursor
+.idea
+.vscode
+.DS_Store

@@ -1,0 +1,84 @@
+# Prometheus 告警规则（蓝图 T9.1）
+#
+# 每条规则对应一个【运维动作】, 写在 annotations 里。
+# for: 2m 是刻意的: 瞬时抖动 (一次重启、一次 GC 尖峰) 不该叫醒人,
+# 只有持续两分钟的状态才值得处理。没有 for 的规则会在刮擦间隙抖动报警。
+
+groups:
+  - name: chainvault
+    rules:
+      # ---- 告警延迟过高 --------------------------------------
+      # 动作: 看 outbox 积压 (chainvault_outbox_dispatch_total 的 retried/dead)
+      #       与 webhook 接收端 → 区分「接收端慢」还是「我们发得慢」。
+      - alert: AlertLatencyHigh
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(chainvault_alert_latency_seconds_bucket[5m]))
+          ) > 10
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "告警投递 P99 延迟超过 10s"
+          action: "查 outbox 积压与 webhook 接收端可用性; 若是重试导致, 看 dead 计数是否在涨。"
+
+      # ---- 订阅掉线 ------------------------------------------
+      # 动作: 检查索引器/监听进程是否还活着, 节点 WS 是否可达。
+      - alert: SubscriptionDown
+        expr: chainvault_subscription_count == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "活跃订阅数为 0, 监听链路已断"
+          action: "看索引器日志是否有订阅错误; 检查节点 WS 端点与网络。"
+
+      # ---- 索引器卡住 ----------------------------------------
+      # 动作: 看索引器日志的 scan batch failed; 区分可重试 (退避中)
+      #       与不可重试 (需要人工)。
+      - alert: ChainHeightStalled
+        expr: |
+          increases(chainvault_chain_height[10m]) == 0
+          and
+          chainvault_chain_height > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "链高度 10 分钟未推进 (shard {{ $labels.shard }})"
+          action: "查索引器日志: 是节点不可用(等), 还是非可重试错误(需人工, 如换归档节点)。"
+
+      # ---- 广播失败率升高 ------------------------------------
+      # 动作: 看风控是否在拦截 (risk 日志), 或节点是否在拒绝交易。
+      - alert: BroadcastFailureRateHigh
+        expr: |
+          sum(rate(chainvault_broadcast_total{outcome!="success"}[5m]))
+            /
+          sum(rate(chainvault_broadcast_total[5m])) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "广播失败率超过 50%"
+          action: "区分 permanent (风控/参数错) 与 failed (节点暂时不可用): 看 outcome 标签。"
+
+      # ---- outbox 死信 --------------------------------------
+      # 动作: 人工查看 dead 消息内容, 修好接收端后重放。
+      - alert: OutboxDeadLetters
+        expr: increase(chainvault_outbox_dispatch_total{result="dead"}[15m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "outbox 出现死信消息"
+          action: "查 dead 消息的 last_err 与接收端状态; 修复后手工把 status 改回 pending 重放。"
+
+      # ---- 指标出口本身挂了（元监控）-------------------------
+      - alert: MetricsEndpointDown
+        expr: up{job="chainvault-indexer"} == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "抓不到 chainvault 指标"
+          action: "确认索引器进程存活且 METRICS_ADDR 已在监听。"
