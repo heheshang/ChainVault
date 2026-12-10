@@ -682,7 +682,10 @@ func (s *Subscriber) SubscribeTransfers(ctx context.Context, q chain.TransferQue
 			case <-ctx.Done():
 				// 外部取消：停掉 Run，等它把 goroutine 收干净。
 				cancel()
-				<-runErr
+				err := <-runErr
+				if err != nil && !errors.Is(err, context.Canceled) {
+					s.logError("eth: subscription stopped", "err", errText(err))
+				}
 				return
 
 			case err := <-runErr:

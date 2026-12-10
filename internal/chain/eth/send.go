@@ -14,7 +14,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 
 	"github.com/kiven/chain/vault/internal/apperr"
-	"github.com/kiven/chain/vault/internal/chain"
 )
 
 // ============================================================
@@ -197,10 +196,6 @@ func WaitReceipt(ctx context.Context, fetcher ReceiptFetcher, headReader BlockNu
 // ============================================================
 // 便捷：把 chain.Hash 转 common.Hash
 // ============================================================
-
-func toCommonHash(h chain.Hash) common.Hash {
-	return common.HexToHash(string(h.Normalized()))
-}
 
 // ChainIDChecker 校验节点 chainID 的最小能力。
 type ChainIDChecker interface {

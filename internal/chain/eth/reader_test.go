@@ -261,7 +261,7 @@ func TestLatestSnapshotRejectsNilStyle(t *testing.T) {
 		// ft 是方法签名（不含 receiver）。
 		for j := 0; j < ft.NumIn(); j++ {
 			in := ft.In(j)
-			if in.Kind() == reflect.Ptr && in.Elem().String() == "big.Int" {
+			if in.Kind() == reflect.Pointer && in.Elem().String() == "big.Int" {
 				t.Fatalf("方法 %s 接受 *big.Int 参数：%s —— 这就是『nil 表示最新』的口子", m.Name, ft)
 			}
 		}

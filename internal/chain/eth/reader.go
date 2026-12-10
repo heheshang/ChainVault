@@ -422,15 +422,52 @@ func translate(err error) error {
 // 校验放在这一层而不是入口层，是因为"地址格式非法"是链访问层的
 // 硬边界：把一个非法地址发给节点，节点的报错五花八门，
 // 反而更难定位。
+//
+// # 为什么先走快速路径（T9.2 优化）
+//
+// evm.ChecksumEIP55 是一条完整路径：hex 解码 → Keccak-256 → 逐字符
+// 重排大小写 → 与输入比对。而本函数对【每个地址】都要调用一次
+// （批量查询 100 个地址 = 100 次 Keccak），绝大多数输入却本来就是
+// 合法的（调用方刚校验过、或来自节点返回）。
+//
+// 快速路径只做两件常数级的事：长度必须是 42、字符必须全是 hex。
+// 全小写地址（最常见的内部形态）通过它之后就是合法的，无需 Keccak。
+// 大小写混排的地址仍走完整校验 —— 只有那里才有"校验和不对"的可能。
+//
+// 这不是"跳过校验"：全大写会被完整路径拒绝，混合大小写也必须匹配。
+// 省掉的只是"对必然正确的输入重复计算哈希"。
 func normalizeAddress(addr chain.Address) (string, error) {
 	s := addr.Normalized().String()
 	if s == "" {
 		return "", fmt.Errorf("%w: empty address", ErrInvalidAddress)
 	}
+	if isLowerHexAddress(s) {
+		return s, nil
+	}
 	if _, ok := evm.ChecksumEIP55(s); !ok {
 		return "", fmt.Errorf("%w: %s", ErrInvalidAddress, s)
 	}
 	return s, nil
+}
+
+// isLowerHexAddress 报告 s 是否是 "0x" + 40 个小写十六进制字符。
+//
+// 全小写是 EIP-55 承认的"无校验和"合法形式（见 evm.ChecksumEIP55 注释），
+// 所以通过它就是合法地址。全大写【不】在此列：EIP-55 严格解释拒绝它。
+func isLowerHexAddress(s string) bool {
+	if len(s) != evm.HexAddressLength {
+		return false
+	}
+	if s[0] != '0' || s[1] != 'x' {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeHash 把交易哈希规范化并校验长度。
@@ -450,4 +487,43 @@ func normalizeHash(hash chain.Hash) (string, error) {
 		return "", fmt.Errorf("%w: hash must be 32 bytes, got %d", ErrInvalidHash, len(raw))
 	}
 	return s, nil
+}
+
+// SendRawTransaction 通过 eth_sendRawTransaction 广播已签名交易，返回交易哈希。
+//
+// raw 必须是 "0x" 前缀的 RLP 编码交易。这里是写链路径：
+// 错误语义（nonce too low / already known / insufficient funds）由
+// apperr.Translate 翻译，调用方据此决定重试还是查池。
+//
+// 注意：返回 nil error 只代表节点接受了这笔交易（进池），
+// 不代表已上链。确认要另走收据轮询（send.go 的 WaitReceipt）。
+func (r *Reader) SendRawTransaction(ctx context.Context, raw string) (chain.Hash, error) {
+	if raw == "" || (raw[:2] != "0x" && raw[:2] != "0X") {
+		return "", errors.New("eth: raw transaction must be 0x-prefixed hex")
+	}
+	res, err := r.call(ctx, "eth_sendRawTransaction", raw)
+	if err != nil {
+		return "", err
+	}
+	var hash string
+	if err := json.Unmarshal(res, &hash); err != nil {
+		return "", fmt.Errorf("eth: decode tx hash: %w", err)
+	}
+	return chain.Hash(hash), nil
+}
+
+// EstimateGas 调用 eth_estimateGas，返回估算的 gas 上限。
+//
+// call 是交易调用对象（from/to/value/data）。节点报错（余额不足、
+// 执行回退）会经 translate 变成领域错误，调用方据此拒绝出金而不是硬发。
+func (r *Reader) EstimateGas(ctx context.Context, call map[string]any) (uint64, error) {
+	raw, err := r.call(ctx, "eth_estimateGas", call)
+	if err != nil {
+		return 0, err
+	}
+	var n hexutil.Uint64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, apperr.Wrap(err, "eth: decode estimate gas")
+	}
+	return uint64(n), nil
 }

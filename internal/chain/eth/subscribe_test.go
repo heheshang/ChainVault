@@ -31,7 +31,6 @@ type fakeSubscription struct {
 
 	mu           sync.Mutex
 	unsubCount   int
-	errConsumed  bool
 	closedChOnce sync.Once
 }
 
@@ -56,19 +55,6 @@ func (s *fakeSubscription) fail(err error) {
 	case s.errCh <- err:
 	default:
 	}
-}
-
-// failAndClose 模拟「连接断开且订阅结束」。
-func (s *fakeSubscription) failAndClose(err error) {
-	s.fail(err)
-	s.closedChOnce.Do(func() { close(s.errCh) })
-}
-
-// unsubCalls 返回退订次数。
-func (s *fakeSubscription) unsubCalls() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.unsubCount
 }
 
 // fakeSource 模拟一条节点连接。
@@ -411,7 +397,10 @@ func TestSubscriber_CancelWhileRelayBlocked(t *testing.T) {
 	cancel()
 
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("unexpected error: %v", err)
+		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("下游阻塞时取消未退出（relay 泄漏）")
 	}

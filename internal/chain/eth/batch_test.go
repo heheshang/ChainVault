@@ -50,9 +50,6 @@ type fakeBatchCaller struct {
 
 	// balance 是返回的余额（十六进制 quantity 字符串）。
 	balance string
-
-	// latency 是每次批量调用的模拟延迟。
-	latency func() // 预留
 }
 
 func newFakeBatchCaller() *fakeBatchCaller {
