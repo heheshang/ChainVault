@@ -81,6 +81,21 @@ func (s *fakeState[T]) next() Step[T] {
 	return s.steps[i]
 }
 
+// set 替换脚本并把游标归零。
+func (s *fakeState[T]) set(steps []Step[T]) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.steps = steps
+	s.idx = 0
+}
+
+// reset 只把游标归零，保留脚本（供 Fake.Reset 复用）。
+func (s *fakeState[T]) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.idx = 0
+}
+
 // Fake 是 Client 的测试实现。
 //
 // 零值不可直接用：至少要给出至少一个方法的脚本，否则所有方法返回零值。
@@ -143,28 +158,19 @@ func NewFake(
 
 // WithHeadScript 设置 Head 的返回序列。
 func (f *Fake) WithHeadScript(steps ...Step[uint64]) *Fake {
-	f.headState.mu.Lock()
-	f.headState.steps = steps
-	f.headState.idx = 0
-	f.headState.mu.Unlock()
+	f.headState.set(steps)
 	return f
 }
 
 // WithBalanceScript 设置 Balance 的返回序列。
 func (f *Fake) WithBalanceScript(steps ...Step[*big.Int]) *Fake {
-	f.balanceState.mu.Lock()
-	f.balanceState.steps = steps
-	f.balanceState.idx = 0
-	f.balanceState.mu.Unlock()
+	f.balanceState.set(steps)
 	return f
 }
 
 // WithTransfersScript 设置 Transfers 的返回序列。
 func (f *Fake) WithTransfersScript(steps ...Step[[]Transfer]) *Fake {
-	f.transferState.mu.Lock()
-	f.transferState.steps = steps
-	f.transferState.idx = 0
-	f.transferState.mu.Unlock()
+	f.transferState.set(steps)
 	return f
 }
 
@@ -291,9 +297,6 @@ func (f *Fake) CallCount(method string) int {
 	return n
 }
 
-// HeadCalls 返回 Head 的调用次数。
-func (f *Fake) HeadCalls() int { return f.CallCount("Head") }
-
 // BalanceCalls 返回 Balance 的调用次数。
 func (f *Fake) BalanceCalls() int { return f.CallCount("Balance") }
 
@@ -306,17 +309,9 @@ func (f *Fake) Reset() {
 	f.calls = nil
 	f.mu.Unlock()
 
-	f.headState.mu.Lock()
-	f.headState.idx = 0
-	f.headState.mu.Unlock()
-
-	f.balanceState.mu.Lock()
-	f.balanceState.idx = 0
-	f.balanceState.mu.Unlock()
-
-	f.transferState.mu.Lock()
-	f.transferState.idx = 0
-	f.transferState.mu.Unlock()
+	f.headState.reset()
+	f.balanceState.reset()
+	f.transferState.reset()
 }
 
 // 编译期约束：fake 必须满足用例层接口。

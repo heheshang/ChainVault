@@ -181,11 +181,14 @@ func parseSegment(part string) (PathSegment, error) {
 // m/44'/60'/0'/0（少一级）只有 4 段 → 报错；
 // m/44'/60'/0/0/0（account 忘了 hardened）→ 报错；
 // m/44'/60'/0'/2/0（change=2）→ 报错。
+//
+// 校验只读路径的形状，不碰密钥材料。
 func ValidateBIP44Path(p Path) error {
-	if len(p.segments) != 5 {
+	if p.Depth() != 5 {
 		return fmt.Errorf("%w: ethereum address path needs 5 levels m/44'/60'/account'/change/index, got %d: %s",
-			ErrInvalidPath, len(p.segments), p)
+			ErrInvalidPath, p.Depth(), p)
 	}
+	segs := p.Segments()
 	// 前两段是固定值，第三段（account）只要求 hardened、值任意。
 	fixed := []struct {
 		index uint32
@@ -195,21 +198,21 @@ func ValidateBIP44Path(p Path) error {
 		{60, "coin type"},
 	}
 	for i, w := range fixed {
-		seg := p.segments[i]
+		seg := segs[i]
 		if !seg.Hardened || seg.Index != w.index {
 			return fmt.Errorf("%w: level %d (%s) must be %d', got %s",
 				ErrInvalidPath, i+1, w.name, w.index, seg)
 		}
 	}
-	if !p.segments[2].Hardened {
-		return fmt.Errorf("%w: account level must be hardened, got %s", ErrInvalidPath, p.segments[2])
+	if !segs[2].Hardened {
+		return fmt.Errorf("%w: account level must be hardened, got %s", ErrInvalidPath, segs[2])
 	}
-	if p.segments[3].Hardened || p.segments[3].Index > 1 {
-		return fmt.Errorf("%w: change level must be 0 or 1 (non-hardened), got %s", ErrInvalidPath, p.segments[3])
+	if segs[3].Hardened || segs[3].Index > 1 {
+		return fmt.Errorf("%w: change level must be 0 or 1 (non-hardened), got %s", ErrInvalidPath, segs[3])
 	}
-	if p.segments[4].Hardened || p.segments[4].Index >= AddressIndexLimit {
+	if segs[4].Hardened || segs[4].Index >= AddressIndexLimit {
 		return fmt.Errorf("%w: address index must be < %d and non-hardened, got %s",
-			ErrInvalidPath, AddressIndexLimit, p.segments[4])
+			ErrInvalidPath, AddressIndexLimit, segs[4])
 	}
 	return nil
 }

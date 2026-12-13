@@ -313,6 +313,11 @@ func (h *handler) withdraw(w http.ResponseWriter, r *http.Request) {
 	}
 	h.metrics.RecordBroadcast(metrics.OutcomeSuccess)
 	h.metrics.ObserveAlertLatency(time.Since(start))
+	// 交易已广播、确认数达到阈值后，与链上 nonce 对账一次：
+	// 对不上说明本地有漏记或并发出金，必须停下并告警而不是继续发。
+	if err := h.broadcaster.nonce.Confirm(r.Context()); err != nil {
+		h.logger.Error("nonce confirm after broadcast", "tx", res.TxHash.Hex(), "err", err.Error())
+	}
 	h.enqueueAlert(r.Context(), res, req)
 
 	writeJSON(w, http.StatusOK, withdrawResponseBody{

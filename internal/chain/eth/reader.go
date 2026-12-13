@@ -102,9 +102,7 @@ func NewReader(caller Caller) *Reader {
 //
 // batch 为 nil 时批量接口返回错误；caller 为 nil 时单次调用返回错误。
 func NewBatchReader(caller Caller, batch BatchCaller) *Reader {
-	r := NewReader(caller)
-	r.batch = batch
-	return r
+	return NewReader(caller).WithBatch(batch)
 }
 
 // WithBatch 挂上批量能力，返回自身以便链式调用。
