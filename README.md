@@ -55,7 +55,19 @@ flowchart LR
     PROM -. "抓取 /metrics（三个进程各一个端口）" .-> MON
     PROM -. "抓取 /metrics" .-> IDX
     PROM -. "抓取 /metrics" .-> WAL
+
+    classDef node fill:#eef2ff,stroke:#4f46e5,stroke-width:1.5px,color:#1e1b4b
+    classDef proc fill:#e8f5ee,stroke:#2da44e,stroke-width:2px,color:#0b3d20
+    classDef db fill:#fff4e5,stroke:#d97706,stroke-width:2px,color:#5c3a00
+    classDef ext fill:#fdecec,stroke:#dc2626,stroke-width:1.5px,color:#5c1010
+    class WS,HTTP node
+    class MON,IDX,WAL proc
+    class PG,RD db
+    class WH,MAIL,PROM,CLIENT ext
 ```
+
+图中的形状沿用 ProcessOn / draw.io 的习惯：**圆角矩形是服务，圆柱是数据库，箭头上的编号是调用顺序**。
+颜色区分角色：紫色是以太坊节点，绿色是 ChainVault 进程，橙色是存储，红色是外部系统。
 
 图中三条主要的读写路径（按进程编号）：
 
