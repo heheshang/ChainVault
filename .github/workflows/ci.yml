@@ -47,10 +47,11 @@ jobs:
         run: go test -race -count=2 ./...
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
           # 必须用 v2 线（用 go1.27 编译）：v1 线的 latest 用 go1.24 编译，
           # 会在版本检查处直接退出（targeted Go version 1.27 > go1.24）。
+          # v2 线需要 action v7（v6 不支持 golangci-lint v2）。
           version: v2.15.0
 
   security:
@@ -104,7 +105,7 @@ jobs:
           echo "✅ 镜像内未发现密钥"
 
       - name: Trivy scan
-        uses: aquasecurity/trivy-action@v0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: chainvault:ci
           severity: HIGH,CRITICAL
