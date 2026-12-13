@@ -22,7 +22,7 @@ flowchart LR
         direction TB
         MON["monitor<br/>实时监控 + 告警生命周期"]
         IDX["indexer<br/>区块索引 + 查询 API"]
-        WAL["walletd<br/>出金签名 + 风控闸门"]
+        WAL["walletd<br/>出金签名 + 风控闸门<br/>替换交易 + 复核"]
     end
 
     subgraph data["存储"]
@@ -48,8 +48,8 @@ flowchart LR
     IDX -- "③ 查询缓存 / 分片" --> RD
     IDX -- "④ 只读查询 API" --> CLIENT
 
-    WAL -- "① nonce / gas / 广播" --> HTTP
-    WAL -- "② 写 risk_events · outbox · nonces" --> PG
+    WAL -- "① nonce / gas / 广播 / 替换" --> HTTP
+    WAL -- "② 写 risk_events · outbox · nonces<br/>读待复核事件" --> PG
     WAL -- "③ 频控令牌桶 / 日累计" --> RD
 
     PROM -. "抓取 /metrics（三个进程各一个端口）" .-> MON
@@ -64,7 +64,8 @@ flowchart LR
 2. **indexer**：① 用 `eth_getLogs` 拉区间日志、批量拉区块头 →
    ② 一个批次一个事务写入 `blocks` / `transfers` 并推进游标 → ③ 可选的两级查询缓存 →
    ④ 通过同进程的只读 API 对外提供查询。
-3. **walletd**：① 读 nonce、估 gas、广播已签名交易 → ② 留痕 `risk_events`、写 outbox、保存已用 nonce →
+3. **walletd**：① 读 nonce、估 gas、广播已签名交易（卡单时用同 nonce 的更高 gas 交易替换）→
+   ② 留痕 `risk_events`、写 outbox、保存已用 nonce，并提供待复核事件的查询与回写 →
    ③ 用 Redis 做频控与日累计（未配置 Redis 时退回进程内实现）。
 
 三个进程的隔离不是「为了微服务而微服务」，而是安全边界：
@@ -313,6 +314,7 @@ sequenceDiagram
         W->>N: eth_sendRawTransaction
         W-->>H: TxHash
         H->>A: 审计（outcome=allow, tx=…）
+        H->>N: eth_getTransactionCount(pending) → 对账 nonce
         H->>H: 告警写入 outbox
         H-->>C: 200 {from, tx_hash, nonce, key_id}
     end
@@ -326,7 +328,8 @@ sequenceDiagram
 4. **私钥信封加密**：只在内存里短暂存在，用完即清零。
 5. **风控闸门**：所有能拒绝的检查都在这里，**签名之前**。
 6. **拒绝路径**：写审计（`outcome=risk_rejected` + 命中规则）→ 返回 403，**没有任何链上副作用**。
-7. **放行路径**：解密私钥 → 再次核对地址 → 签名 → 广播 → 审计（`outcome=allow` + tx 哈希）→ 告警入 outbox → 200。
+7. **放行路径**：解密私钥 → 再次核对地址 → 签名 → 广播 → 审计（`outcome=allow` + tx 哈希）→
+   与链上 nonce 对账一次（不一致只记录错误并告警，不中断已成功的出金）→ 告警入 outbox → 200。
 
 风控规则链按固定优先级执行，顺序本身就是语义：
 
@@ -343,6 +346,72 @@ rate       → 令牌桶频控
 
 **审计在三条路径上都写**：参数/风控拒绝、广播失败、成功。任何没有记录的请求都可以被追问「它去哪了」。
 审计日志是哈希链（每条记录含前一条的哈希），改任何一条都会让后续全部失效。
+walletd 每分钟把链尾哈希写进日志，供外部锚定（上链 / 异地存储）：
+能改日志的人可以重算整条链，只有外部记录才能发现越界篡改。
+运维可随时只读地验证并取链尾：
+
+```bash
+walletd audit-chain audit/chainvault.audit.log   # 先验证哈希链，再输出链尾哈希
+```
+
+### 2.3.1 卡单处理：加速 / 取消
+
+交易进池后迟迟不上链时，用同 nonce 的更高 gas 交易替换它：
+
+```text
+POST /replace  {"tx_hash": "0x…", "action": "cancel" | "speedup", "extra_tip": "…"}
+```
+
+- 先按哈希查原交易，**仍在 mempool** 才处理（已上链返回 409）。
+- `cancel`：`to = self`、`value = 0`；`speedup`：保留原 to / value / data。
+- 两者都至少涨价 10%（节点接受替换的下限），并核对「原交易确实由本钱包签出」，
+  否则会用我们的 nonce 覆盖别人的交易。
+- 结果写审计（`replace.<action>`，含新旧哈希）。
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 调用方
+    participant H as walletd HTTP
+    participant N as 节点
+    participant E as eth 替换逻辑
+    participant A as 审计日志
+
+    C->>H: POST /replace {tx_hash, action, extra_tip?}
+    H->>H: 校验 tx_hash（32 字节 hex）与 action
+    H->>N: eth_getTransactionByHash
+    alt 查不到 / 已上链
+        H-->>C: 404 / 409（没有可替换的交易）
+    else 仍在 mempool
+        H->>N: eth_getRawTransactionByHash
+        H->>E: SpeedUp / Cancel（同 nonce，gas ≥ +10%）
+        E->>E: 核对原交易发送方就是本钱包
+        E->>N: eth_sendRawTransaction（新交易）
+        H->>A: 审计（replace.<action>，旧哈希 → 新哈希）
+        H-->>C: 200 {original, replacement}
+    end
+```
+
+替换交易与被替换的交易共享同一个 nonce：节点只会接受其中一笔，所以结果要么是新交易上链，要么是原交易上链，不会两笔都成功。
+
+### 2.3.2 风控事件人工复核
+
+`risk_events` 是 append-only 的证据，复核只改复核列（`review_state` / `review_note` / `reviewed_at`）：
+
+```text
+GET  /risk/pending?limit=100
+POST /risk/review  {"request_id": "…", "state": "approved" | "rejected", "note": "…"}
+```
+
+复核接口只在配置了持久化留痕时注册；终态事件再次复核返回 409，每次复核都写审计。
+
+复核列与原始参数分开，所以复核不会改变「当时风控看到了什么」：
+
+| 列            | 写入方 | 可否修改 |
+| ------------- | ------ | -------- |
+| 原始请求参数  | walletd | ❌ append-only |
+| `review_state` | 复核接口 | ✅ 仅 `pending` 可改 |
+| `review_note` / `reviewed_at` | 复核接口 | ✅ 随复核一起写 |
 
 ### 2.4 查询 API：keyset 分页 + 两级缓存
 
@@ -594,13 +663,13 @@ IMAGE_TAG=$(git rev-parse --short HEAD) docker compose \
 
 生产编排里三个进程的端口都只绑宿主机回环，对外必须经过反向代理：
 
-| 进程      | 入口     | 端口                        | 说明                               |
-| --------- | -------- | --------------------------- | ---------------------------------- |
-| `indexer` | 查询 API | `API_PORT` 8080             | 只读查询，可水平扩展               |
-| `indexer` | 指标     | `METRICS_PORT` 9090         | `/metrics` + `/healthz`            |
-| `monitor` | 指标     | `MONITOR_METRICS_PORT` 9091 | 订阅数、告警、outbox               |
-| `walletd` | 出金 API | `WALLETD_PORT` 8081         | 必须由反向代理做鉴权，绝不直接对外 |
-| `walletd` | 指标     | `WALLET_METRICS_PORT` 9092  | 广播结果、outbox                   |
+| 进程      | 入口     | 端口                        | 说明                                                          |
+| --------- | -------- | --------------------------- | ------------------------------------------------------------- |
+| `indexer` | 查询 API | `API_PORT` 8080             | 只读查询，可水平扩展                                          |
+| `indexer` | 指标     | `METRICS_PORT` 9090         | `/metrics` + `/healthz`                                       |
+| `monitor` | 指标     | `MONITOR_METRICS_PORT` 9091 | 订阅数、告警、outbox                                          |
+| `walletd` | 查询 API | `WALLETD_PORT` 8081         | 出金、加速/取消、风控复核；必须由反向代理做鉴权，绝不直接对外 |
+| `walletd` | 指标     | `WALLET_METRICS_PORT` 9092  | 广播结果、outbox                                              |
 
 `walletd` 是唯一持有私钥的进程；审计日志写在独立数据卷（`auditdata`）上，
 容器根文件系统是只读的。
@@ -629,13 +698,14 @@ IMAGE_TAG=$(git rev-parse --short HEAD) docker compose \
 
 ### 6.3 运维手册
 
-| 现象         | 排查顺序                                                                |
-| ------------ | ----------------------------------------------------------------------- |
-| 索引不动     | `chain_height` → 索引器日志里的 `scan batch failed` 与 `retryable` 字段 |
-| 告警不来     | `subscription_count` → outbox 里 `status='dead'` 的行 → `last_error`    |
-| 出金被拒     | `risk_events` 里按 `request_id` 查 `hit_rule` 与 `reason`               |
-| 出金广播失败 | 审计日志（哈希链）→ `apperr.IsRetryable` 对应的类别                     |
-| 数据对不上   | `scan_cursor` 的 `scanned_block` vs `confirmed_block` vs 链头           |
+| 现象         | 排查顺序                                                                              |
+| ------------ | ------------------------------------------------------------------------------------- |
+| 索引不动     | `chain_height` → 索引器日志里的 `scan batch failed` 与 `retryable` 字段               |
+| 告警不来     | `subscription_count` → outbox 里 `status='dead'` 的行 → `last_error`                  |
+| 出金被拒     | `risk_events` 里按 `request_id` 查 `hit_rule` 与 `reason`，复核进度看 `/risk/pending` |
+| 交易卡在池里 | `POST /replace`（`speedup` 提 gas，`cancel` 置零自转）；审计里有新旧哈希              |
+| 出金广播失败 | 审计日志（哈希链）→ `apperr.IsRetryable` 对应的类别                                   |
+| 数据对不上   | `scan_cursor` 的 `scanned_block` vs `confirmed_block` vs 链头                         |
 
 详见 [`docs/runbook.md`](docs/runbook.md)。
 
@@ -680,7 +750,8 @@ make lint          # gofmt + go vet + golangci-lint
 
 | 项               | 现状                                                            | 建议                                              |
 | ---------------- | --------------------------------------------------------------- | ------------------------------------------------- |
-| 签名器           | 本地持有助记词（`hdSigner`）                                    | 生产换成 KMS / HSM 实现 `wallet.Signer`，接口不变 |
+| 签名器           | 助记词在本地，签名前置/解密都走信封（`hdSigner` + `Sealer`）    | 生产换成 KMS / HSM 实现 `wallet.Signer`，接口不变 |
+| 替换交易         | `/replace` 依赖节点 `eth_getRawTransactionByHash`               | 不支持该方法的节点可由调用方直接提交原始交易      |
 | 监控目标热更新   | `MONITOR_RELOAD_INTERVAL>0` 时按 `MONITOR_TARGETS` 增量起停目标 | 生产可接配置中心（Consul/Nacos）作为目标来源      |
 | 多链并行         | 每个进程绑定单条链                                              | 按 `shard` 分片，多实例共享一套库                 |
 | 索引器横向扩展   | 单实例推进单分片游标                                            | `scan_cursor.shard` 已支持多分片，需加分片分配器  |
