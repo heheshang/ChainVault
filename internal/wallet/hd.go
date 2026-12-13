@@ -1,53 +1,35 @@
-// 本文件是 HD 钱包派生（蓝图 T7.1）：BIP39 助记词 → seed → BIP32 主密钥 → BIP44 路径。
+// 本文件是 HD 钱包派生：BIP39 助记词 → seed → BIP32 主密钥 → BIP44 路径。
 //
-// # 整条链路
+//	助记词 ──BIP39 PBKDF2-HMAC-SHA512──► seed(64B)
+//	       ──BIP32 HMAC-SHA512("Bitcoin seed")──► 主私钥 k + 主链码 c
+//	       ──CKDpriv 逐层──► m/44'/60'/0'/0/i
+//	       ──secp256k1 Q = k·G──► Keccak256(X||Y)[12:] → 地址
 //
-//	助记词(12~24 个英文单词) ──BIP39 PBKDF2-HMAC-SHA512──► seed (64 字节)
-//	                                                        │
-//	                              BIP32: HMAC-SHA512("Bitcoin seed", seed)
-//	                                                        ▼
-//	                                               主私钥 k + 主链码 c
-//	                                                        │
-//	     m / 44' / 60' / 0' / 0 / i      （每层 CKDpriv：HMAC-SHA512(c, ...)）
-//	                                                        ▼
-//	                                                 第 i 个账户私钥
-//	                                                        │
-//	                                          secp256k1: Q = k·G
-//	                                                        ▼
-//	                                          Keccak256(X||Y)[12:] → 地址
+// 地址的最后一步与签名模块共用 internal/evm 的实现，
+// 保证「派生出来的地址」和「签出来的地址」逐字节同构。
 //
-// 与 internal/evm 的分工：地址的最后一步（公钥 → Keccak → 末 20 字节 → EIP-55）
-// 与签名模块共用同一条实现，保证「派生出来的地址」和「签出来的地址」逐字节同构。
+// # BIP44 路径的每一段
 //
-// # BIP44 路径里每一段是什么
+//	44'  purpose       60'  coin type（60 = 以太坊）
+//	0'   account       0    change（0 = 外部链，以太坊无找零概念）
+//	i    address index
 //
-//	44'  purpose：BIP44 的固定标识
-//	60'  coin type：60 = 以太坊（比特币是 0）。SLIP-44 注册表定义。
-//	0'   account：一个助记词可以管多个"账户"（不同的资金池/租户）
-//	0    change：0 = 外部链（收付款地址），1 = 内部链（找零）。
-//	     以太坊没有找零概念，行业惯例只使用 0；用 1 派生出的地址
-//	     同样合法，但不会和任何工具对得上。
-//	i    address index：第 i 个地址
-//
-// 带撇号（'）的是 hardened 派生：子密钥 = 父私钥 + HMAC(...)，子密钥无法由
-// 父【公钥】推出。change / address 两段通常是非 hardened，这样只需要交付
-// 扩展公钥（xpub）就能在观察侧派生出所有收款地址、而拿不到私钥。
+// 带撇号的是 hardened 派生：子密钥无法由父公钥推出。change/address 两段通常
+// 非 hardened，这样只交付扩展公钥（xpub）就能在观察侧派生收款地址而拿不到私钥。
 //
 // # 为什么路径写错时必须报错
 //
-// 「少一级」的路径不会让派生失败 —— BIP32 对任意深度都定义良好，
-// m/44'/60'/0'/0 本身就是一个合法的私钥。错误只在【语义】上：
-// 它对应的不是"第 0 个地址"，而是另一个完全不同的、看起来同样正常的账户。
-// 如果实现默默接受，最坏的情况是把资产转到自己「以为」是热钱包、
-// 实际却是另一个私钥的地址上。因此本包把路径解析成固定形状的段列表，
-// 深度不对、有非数字段、字段越界、缺 hardened 标记，一律返回错误。
+// 「少一级」不会让派生失败 —— BIP32 对任意深度都定义良好，m/44'/60'/0'/0
+// 本身就是一个合法私钥。错误只在语义上：它不是「第 0 个地址」，
+// 而是另一个看起来同样正常的账户。默默接受的最坏后果是把资产转到
+// 自己「以为」是热钱包、实际却是另一个私钥的地址。因此本包要求固定深度、
+// 数字段、字段范围与 hardened 标记，任一不符即报错。
 //
 // # 助记词的生命周期
 //
-// 助记词只在 DeriveAddress / MasterFromMnemonic 这次调用里存在：
-// 拼出 seed 后立即清零 seed，返回前清零扩展私钥。字符串本身不可清零
-// （Go 字符串不可变），所以更严格的做法是调用方把助记词放在 []byte 里，
-// 用完自己清零；本包能保证的是「除调用方持有的那份之外，不再留副本」。
+// 拼出 seed 后立即清零 seed，返回前清零扩展私钥。Go 字符串不可清零，
+// 所以更严格的做法是调用方用 []byte 持有助记词并自行清零；
+// 本包保证的是「除调用方持有的那份之外，不再留副本」。
 package wallet
 
 import (
@@ -416,16 +398,12 @@ func zeroECDSAKey(k *ecdsa.PrivateKey) {
 	k.D.SetInt64(0)
 }
 
-// PrivateKeyHex 返回私钥的 64 字符小写 hex（不带 0x）。
-//
-// 只给需要序列化私钥的调用方（如信封加密的测试）用：私钥一旦变成字符串，
-// 就无法被清零，调用方必须自己保证它不落日志、不落盘。
-func PrivateKeyHex(priv *ecdsa.PrivateKey) string {
-	return hex.EncodeToString(crypto.FromECDSA(priv))
-}
-
 // PrivateKeyFromHex 解析 64 字符 hex 私钥。
+//
+// 这是私钥唯一的文本进出通道：调用方（测试 / 运维脚本）用 PrivateKeyHex
+// 序列化、再用本函数读回；两者都只在必要时使用。
 func PrivateKeyFromHex(s string) (*ecdsa.PrivateKey, error) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "0x")
 	raw, err := hex.DecodeString(s)
 	if err != nil {
 		return nil, fmt.Errorf("wallet: private key is not hex: %w", err)
@@ -436,6 +414,18 @@ func PrivateKeyFromHex(s string) (*ecdsa.PrivateKey, error) {
 		return nil, fmt.Errorf("wallet: private key: %w", err)
 	}
 	return priv, nil
+}
+
+// PrivateKeyFingerprint 返回私钥的短指纹（地址的 hex 前缀）。
+//
+// 日志与审计只需要「是不是同一把钥匙」，不需要私钥本身：
+// 完整 hex 一旦进入字符串就无法清零，因此不提供。
+func PrivateKeyFingerprint(priv *ecdsa.PrivateKey) string {
+	if priv == nil {
+		return ""
+	}
+	h := AddressFromPrivateKey(priv).Hex()
+	return h[:min(len(h), 10)]
 }
 
 // derivePrivateKey 派生指定下标的私钥。

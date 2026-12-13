@@ -1,54 +1,67 @@
+// Package config 把环境变量翻译成各进程的强类型配置。
+//
+// # 分层
+//
+//	config             环境变量 → 结构体（env.go 提供取值原语，process.go 提供进程配置）
+//	领域包（indexer/monitor/alert/risk） 自己的算法默认值
+//
+// 这样默认值只有一个出处：谁定义语义，谁定义默认值。cmd 层因此只剩装配。
+//
+// # .env 的作用范围
+//
+// 只用于本地开发：从当前工作目录向上找 .env 并加载，已存在的系统环境变量
+// 不会被覆盖。生产环境由编排注入环境变量，不会命中这个文件。
 package config
 
 import (
-	"errors"
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/joho/godotenv"
 )
 
-type Config struct {
-	RPCURL      string
-	ChainID     string
-	DatabaseURL string
-	Address     common.Address
-}
+var loadEnvOnce sync.Once
 
-func Load() (*Config, error) {
-	loadDotEnv()
-	//启动即校验：RPC URL 非空、chainID 与 URL 不矛盾、阈值 > 0、监听地址格式合法（common.IsHexAddress + EIP-55 校验）
-	if os.Getenv("RPC_URL") == "" {
-		return nil, errors.New("RPC_URL is not set")
-	}
-	if os.Getenv("CHAIN_ID") == "" {
-		return nil, errors.New("CHAIN_ID is not set")
-	}
-	if os.Getenv("DATABASE_URL") == "" {
-		return nil, errors.New("DATABASE_URL is not set")
-	}
-	//监听地址格式合法（common.IsHexAddress + EIP-55 校验）
-	if !common.IsHexAddress(os.Getenv("ADDRESS")) {
-		return nil, errors.New("ADDRESS is not a valid address")
-	}
-	addrStr := os.Getenv("ADDRESS")
-	if common.HexToAddress(addrStr).Hex() != addrStr {
-		return nil, errors.New("ADDRESS is not a valid address")
-	}
-
-	return NewConfig(), nil
-}
-
-// loadDotEnv 从当前工作目录向上查找 .env 并加载。
-// 这样无论从仓库根目录运行 `go run ./cmd/xxx`，还是在包目录内执行
-// `go test ./...`，都能找到仓库根目录的 .env。
-// .env 中已存在的系统环境变量不会被覆盖。
 func loadDotEnv() {
+	loadEnvOnce.Do(loadDotEnvFile)
+}
+
+// ReloadDotEnv 重新读取 .env 并覆盖进程环境里的同名变量。
+//
+// 只覆盖 .env 中出现的键：系统环境注入的值（生产编排）不受影响，
+// 除非它们也在文件里被显式覆盖。热加载用它拿到最新的文件内容。
+func ReloadDotEnv() error {
 	dir, err := os.Getwd()
 	if err != nil {
-		log.Println("无法获取工作目录，将使用系统环境变量")
+		return err
+	}
+	for {
+		path := filepath.Join(dir, ".env")
+		if _, err := os.Stat(path); err == nil {
+			vals, err := godotenv.Read(path)
+			if err != nil {
+				return err
+			}
+			for k, v := range vals {
+				if err := os.Setenv(k, v); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil // 没有 .env：生产由编排注入，无需重载。
+		}
+		dir = parent
+	}
+}
+
+func loadDotEnvFile() {
+	dir, err := os.Getwd()
+	if err != nil {
 		return
 	}
 	for {
@@ -61,18 +74,8 @@ func loadDotEnv() {
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			break
+			return
 		}
 		dir = parent
-	}
-	log.Println("未找到 .env 文件，将使用系统环境变量")
-}
-
-func NewConfig() *Config {
-	return &Config{
-		RPCURL:      os.Getenv("RPC_URL"),
-		ChainID:     os.Getenv("CHAIN_ID"),
-		DatabaseURL: os.Getenv("DATABASE_URL"),
-		Address:     common.HexToAddress(os.Getenv("ADDRESS")),
 	}
 }

@@ -6,15 +6,21 @@
 #       -f deploy/docker-compose.prod.yml --env-file .env up -d
 #
 # 与 docker-compose.yml(本地开发依赖)的区别:
-#   - 增加 indexer 应用进程;
-#   - 应用端口(API / 指标)只绑回环, 由宿主机上的 reverse proxy 对外;
+#   - 增加三个应用进程: indexer(读链入库+查询 API)、
+#     monitor(实时告警)、walletd(出金, 唯一持有私钥的进程);
+#   - 应用端口(API / 指标 / 出金入口)只绑回环, 由宿主机上的 reverse proxy 对外;
 #   - 镜像用固定 tag, 不用 latest(回滚要能指名道姓)。
+#
+# 三个进程用同一镜像的不同构建产物(TARGET 见 Dockerfile), 各自只做一件事:
+#   indexer  只读链 + 写 transfers/blocks
+#   monitor  只读链 + 写 alerts/outbox
+#   walletd  持私钥 + 广播 + 写审计
 # ============================================================
 name: chainvault-prod
 
 services:
   indexer:
-    image: chainvault:${IMAGE_TAG:?请指定 IMAGE_TAG(回滚需要固定 tag)}
+    image: chainvault-indexer:${IMAGE_TAG:?请指定 IMAGE_TAG(回滚需要固定 tag)}
     container_name: chainvault-indexer
     restart: unless-stopped
     env_file:
@@ -39,6 +45,67 @@ services:
     # 注意: distroless 镜像里没有 shell / curl, 无法在容器内做 HTTP 探活。
     # 探活由宿主机上的 reverse proxy 或外部监控探测 127.0.0.1:9090/healthz,
     # 见 docs/runbook.md。不要写一个永远失败的 healthcheck。
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+  monitor:
+    image: chainvault-monitor:${IMAGE_TAG:?请指定 IMAGE_TAG(回滚需要固定 tag)}
+    container_name: chainvault-monitor
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      RPC_URL: http://geth:8545
+      WS_URL: ws://geth:8546
+      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-appdb}?sslmode=disable
+      MONITOR_METRICS_ADDR: 0.0.0.0:9091
+    ports:
+      - "127.0.0.1:${MONITOR_METRICS_PORT:-9091}:9091"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      geth:
+        condition: service_started
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - backend
+
+  walletd:
+    image: chainvault-walletd:${IMAGE_TAG:?请指定 IMAGE_TAG(回滚需要固定 tag)}
+    container_name: chainvault-walletd
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    environment:
+      RPC_URL: http://geth:8545
+      DATABASE_URL: postgres://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:-appdb}?sslmode=disable
+      REDIS_URL: redis://redis:6379/0
+      WALLETD_ADDR: 0.0.0.0:8081
+      METRICS_ADDR: 0.0.0.0:9092
+      # 审计日志需要可写目录: read_only 根文件系统下单独挂一个卷
+      AUDIT_LOG_PATH: /var/lib/chainvault/audit/chainvault.audit.log
+    ports:
+      # 出金入口绝不能直接对外: 只回环, 由反向代理做鉴权
+      - "127.0.0.1:${WALLETD_PORT:-8081}:8081"
+      - "127.0.0.1:${WALLET_METRICS_PORT:-9092}:9092"
+    volumes:
+      - auditdata:/var/lib/chainvault/audit
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      geth:
+        condition: service_started
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -120,4 +187,6 @@ volumes:
   gethdata:
     driver: local
   redisdata:
+    driver: local
+  auditdata:
     driver: local

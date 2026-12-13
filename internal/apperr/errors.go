@@ -1,10 +1,10 @@
 // Package apperr 定义 ChainVault 的领域错误分型与可重试语义。
 //
-// 使用约定（蓝图 T2.1）：
+// 使用约定：
 //
-//  1. 业务代码只用 errors.Is / errors.As 判错，禁止用字符串匹配判错。
+//  1. 业务代码只用 errors.Is / errors.As 判错，禁止字符串匹配。
 //  2. 包装错误统一用 fmt.Errorf("...: %w", err) 或本包的 Wrap。
-//  3. 字符串匹配只允许出现在 Translate 内部——那是整个仓库里唯一一处
+//  3. 字符串匹配只允许出现在 Translate 内部 —— 那是整个仓库里唯一一处
 //     把 RPC/网络层原始报错翻译成领域语义的地方（协议边界）。
 //  4. 可重试语义统一用 IsRetryable(err) 判定，不要在调用点自己拼规则。
 package apperr
@@ -39,16 +39,13 @@ const (
 	KindAlreadyKnown
 	// KindStateUnavailable 表示节点上不存在所查询的历史状态。
 	//
-	// 典型场景：向非归档节点查询一个较老区块的余额/code，
-	// 节点已经把该块的状态裁剪掉了（pruned），只能回答「最新」。
-	// 这类错误【不可重试】—— 重试同一个请求还是同样的结果，
-	// 唯一解法是换一个提供归档状态的节点。
+	// 典型场景：向非归档节点查询较老区块的余额/code，节点已把该状态裁剪掉。
+	// 不可重试 —— 同一个请求重试一万次也是同样结果，唯一解法是换归档节点。
 	KindStateUnavailable
 	// KindTransactionNotFound 表示按哈希查不到交易。
 	//
-	// 可能原因：交易从未发出 / 还在 mempool 未上链（PendingNonceAt 才是对的问法）
-	// / 节点没同步到该区块 / 该交易所在区块已被裁剪。
-	// 不可重试（短期可重试，但也拿不到；调用方应查 receipt）。
+	// 可能原因：从未发出 / 还在 mempool（这时该问 PendingNonceAt）/
+	// 节点没同步到该区块 / 区块已被裁剪。
 	KindTransactionNotFound
 )
 

@@ -1,4 +1,3 @@
-// 本文件是 T8.2 的验收测试：告警状态机的全路径与并发。
 package alert
 
 import (
@@ -13,7 +12,7 @@ import (
 // base 是固定的起始时间（测试里不依赖真实时钟）。
 var base = time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
 
-// memoryRepo 是 Repo 的内存实现，带乐观锁语义（与 PG 的条件更新一致）。
+// memoryRepo 是 Repo 的内存实现，Transit 带条件更新语义（与 PG 的 WHERE state = $2 一致）。
 type memoryRepo struct {
 	mu     sync.Mutex
 	rows   map[string]*Alert
@@ -33,22 +32,6 @@ func (r *memoryRepo) Insert(_ context.Context, a *Alert) error {
 	return nil
 }
 
-// Transition 是乐观锁的核心：只有当前状态等于 From 才更新。
-func (r *memoryRepo) Transition(_ context.Context, dedupKey string, from, to State) (bool, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	a, ok := r.rows[dedupKey]
-	if !ok {
-		return false, ErrNotFound
-	}
-	if a.State != from {
-		return false, nil // 另一个 worker 先改了
-	}
-	a.State = to
-	a.UpdatedAt = a.UpdatedAt.Add(time.Second)
-	return true, nil
-}
-
 func (r *memoryRepo) Get(_ context.Context, dedupKey string) (*Alert, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -60,11 +43,21 @@ func (r *memoryRepo) Get(_ context.Context, dedupKey string) (*Alert, error) {
 	return &cp, nil
 }
 
-func (r *memoryRepo) AppendEvent(_ context.Context, ev Event) error {
+// Transit 模拟「条件更新 + 写事件」的原子事务。
+func (r *memoryRepo) Transit(_ context.Context, dedupKey string, from, to State, ev Event) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	a, ok := r.rows[dedupKey]
+	if !ok {
+		return false, ErrNotFound
+	}
+	if a.State != from {
+		return false, nil
+	}
+	a.State = to
+	a.UpdatedAt = ev.At
 	r.events = append(r.events, ev)
-	return nil
+	return true, nil
 }
 
 func (r *memoryRepo) EventsFor(dedupKey string) []Event {
@@ -93,14 +86,21 @@ func newTestMachine(t *testing.T, repo Repo) (*Machine, *time.Time) {
 
 func newAlert(key string) *Alert {
 	return &Alert{
-		DedupKey:  key,
-		Address:   "0x1111111111111111111111111111111111111111",
-		TxHash:    "0x" + fmt.Sprintf("%064x", 1),
-		Amount:    "1000",
-		State:     StateDetected,
-		CreatedAt: base,
-		UpdatedAt: base,
+		DedupKey:    key,
+		Address:     "0x1111111111111111111111111111111111111111",
+		TxHash:      "0x" + fmt.Sprintf("%064x", 1),
+		Amount:      "1000",
+		BlockNumber: 100,
 	}
+}
+
+func mustDetected(t *testing.T, m *Machine, key string) *Alert {
+	t.Helper()
+	a, err := m.Detected(context.Background(), newAlert(key))
+	if err != nil {
+		t.Fatalf("Detected(%s): %v", key, err)
+	}
+	return a
 }
 
 // TestHappyPath 覆盖 DETECTED → CONFIRMING → CONFIRMED → FINALIZED。
@@ -108,50 +108,33 @@ func TestHappyPath(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	m, now := newTestMachine(t, repo)
-	if err := repo.Insert(ctx, newAlert("k1")); err != nil {
-		t.Fatal(err)
-	}
 
-	// DETECTED 之后立即启动确认窗口。
-	a, err := m.OnDetected(ctx, "k1")
-	if err != nil {
-		t.Fatal(err)
-	}
+	a := mustDetected(t, m, "k1")
 	if a.State != StateConfirming {
 		t.Fatalf("state = %s, want CONFIRMING", a.State)
 	}
 
-	// 确认进度未达 N：仍 CONFIRMING。
 	*now = now.Add(time.Minute)
-	a, err = m.OnConfirmation(ctx, "k1", 3)
-	if err != nil {
+	if a, err := m.OnConfirmation(ctx, "k1", 3); err != nil {
 		t.Fatal(err)
-	}
-	if a.State != StateConfirming {
+	} else if a.State != StateConfirming {
 		t.Fatalf("state = %s after 3 confs, want CONFIRMING", a.State)
 	}
 
-	// 达到 N：CONFIRMED。
 	*now = now.Add(time.Minute)
-	a, err = m.OnConfirmation(ctx, "k1", 5)
-	if err != nil {
+	if a, err := m.OnConfirmation(ctx, "k1", 5); err != nil {
 		t.Fatal(err)
-	}
-	if a.State != StateConfirmed {
+	} else if a.State != StateConfirmed {
 		t.Fatalf("state = %s after 5 confs, want CONFIRMED", a.State)
 	}
 
-	// 超过 finality 窗口：FINALIZED。
 	*now = now.Add(5 * time.Minute)
-	a, err = m.OnFinalized(ctx, "k1")
-	if err != nil {
+	if a, err := m.OnFinalized(ctx, "k1"); err != nil {
 		t.Fatal(err)
-	}
-	if a.State != StateFinalized {
+	} else if a.State != StateFinalized {
 		t.Fatalf("state = %s, want FINALIZED", a.State)
 	}
 
-	// 事件链完整。
 	var got []State
 	for _, ev := range repo.EventsFor("k1") {
 		got = append(got, ev.To)
@@ -160,6 +143,10 @@ func TestHappyPath(t *testing.T) {
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("events = %v, want %v", got, want)
 	}
+	if n := m.PendingTimers(); n != 0 {
+		t.Fatalf("pending timers after FINALIZED = %d, want 0", n)
+	}
+	m.Close()
 }
 
 // TestReorgRetractsConfirmed 覆盖重组：已 CONFIRMED 的告警转 REORGED 并发撤回事件。
@@ -167,16 +154,11 @@ func TestReorgRetractsConfirmed(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	m, _ := newTestMachine(t, repo)
-	if err := repo.Insert(ctx, newAlert("k2")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.OnDetected(ctx, "k2"); err != nil {
-		t.Fatal(err)
-	}
+
+	mustDetected(t, m, "k2")
 	if _, err := m.OnConfirmation(ctx, "k2", 5); err != nil {
 		t.Fatal(err)
 	}
-
 	a, err := m.OnReorg(ctx, "k2", "block 100 orphaned")
 	if err != nil {
 		t.Fatal(err)
@@ -184,7 +166,7 @@ func TestReorgRetractsConfirmed(t *testing.T) {
 	if a.State != StateReorged {
 		t.Fatalf("state = %s, want REORGED", a.State)
 	}
-	// 撤回事件有独立类型。
+
 	var sawRetract bool
 	for _, ev := range repo.EventsFor("k2") {
 		if ev.Kind == EventRetract {
@@ -197,71 +179,89 @@ func TestReorgRetractsConfirmed(t *testing.T) {
 	if !sawRetract {
 		t.Fatal("no retract event emitted")
 	}
+	m.Close()
 }
 
-// TestIllegalTransitions 覆盖非法迁移：全部必须被拒。
+// TestIllegalTransitions 覆盖非法迁移：全部必须被拒，且不写事件。
 func TestIllegalTransitions(t *testing.T) {
 	ctx := context.Background()
-	repo := newMemoryRepo()
-	m, _ := newTestMachine(t, repo)
 
 	cases := []struct {
 		name  string
-		setup State
-		act   func(context.Context, string) error
+		setup func(*Machine, string) error
 	}{
-		{"CONFIRMED -> DETECTED", StateConfirmed, func(ctx context.Context, k string) error {
-			_, err := m.OnDetected(ctx, k)
+		{"DETECTED -> CONFIRMED（跳过 CONFIRMING）", func(m *Machine, k string) error {
+			_, err := m.OnConfirmation(ctx, k, 99)
 			return err
 		}},
-		{"DETECTED -> CONFIRMED (skip confirming)", StateDetected, func(ctx context.Context, k string) error {
-			_, err := m.OnConfirmation(ctx, k, 5)
+		{"DETECTED -> FINALIZED", func(m *Machine, k string) error {
+			_, err := m.OnFinalized(ctx, k)
 			return err
 		}},
-		{"REORGED -> CONFIRMED", StateReorged, func(ctx context.Context, k string) error {
-			_, err := m.OnConfirmation(ctx, k, 5)
+		{"DETECTED -> EXPIRED", func(m *Machine, k string) error {
+			_, err := m.OnTimeout(ctx, k)
 			return err
 		}},
-		{"FINALIZED -> REORGED", StateFinalized, func(ctx context.Context, k string) error {
+		{"CONFIRMING -> FINALIZED", func(m *Machine, k string) error {
+			if _, err := m.OnConfirmation(ctx, k, 0); err != nil {
+				return err
+			}
+			_, err := m.OnFinalized(ctx, k)
+			return err
+		}},
+		{"FINALIZED -> REORGED", func(m *Machine, k string) error {
+			if err := stepToConfirmed(ctx, m, k); err != nil {
+				return err
+			}
+			if _, err := m.OnFinalized(ctx, k); err != nil {
+				return err
+			}
 			_, err := m.OnReorg(ctx, k, "late reorg")
 			return err
 		}},
 	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			key := "illegal-" + tc.name
-			a := newAlert(key)
-			a.State = tc.setup
-			if err := repo.Insert(ctx, a); err != nil {
+			repo := newMemoryRepo()
+			m, _ := newTestMachine(t, repo)
+			// 先落库但保持在 DETECTED，避免 Detected 直接推进。
+			if err := repo.Insert(ctx, newAlert(tc.name)); err != nil {
 				t.Fatal(err)
 			}
-			err := tc.act(ctx, key)
-			if !errors.Is(err, ErrIllegalTransition) {
+			if err := tc.setup(m, tc.name); !errors.Is(err, ErrIllegalTransition) {
 				t.Fatalf("err = %v, want ErrIllegalTransition", err)
 			}
+			m.Close()
 		})
 	}
 }
 
+// stepToConfirmed 用最小步骤把告警推到 CONFIRMED。
+func stepToConfirmed(ctx context.Context, m *Machine, key string) error {
+	if _, err := m.Detected(ctx, newAlert(key)); err != nil && !errors.Is(err, ErrDuplicate) {
+		return err
+	}
+	_, err := m.OnConfirmation(ctx, key, 99)
+	return err
+}
+
 // TestConcurrentWorkersOnlyOneWins 是并发验收：
-// 两个 worker 同时推同一条告警，只有一个成功（乐观锁生效）。
+// 多个 worker 同时推同一条告警，状态只推进一次、只写一条迁移事件。
 func TestConcurrentWorkersOnlyOneWins(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	m, _ := newTestMachine(t, repo)
-	if err := repo.Insert(ctx, newAlert("race")); err != nil {
-		t.Fatal(err)
-	}
 
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, err := m.OnDetected(ctx, "race")
+			_, err := m.Detected(ctx, newAlert("race"))
 			switch {
 			case err == nil:
-				// 赢家，或者是「状态已经是目标值」的幂等重放（at-least-once 投递）。
+				// 赢家，或读到已是 CONFIRMING 的幂等重放。
 			case errors.Is(err, ErrConflict):
 				// 输家：读到旧状态后条件更新失败。
 			default:
@@ -270,9 +270,8 @@ func TestConcurrentWorkersOnlyOneWins(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	defer m.Close()
 
-	// 真正的保证：状态只被推进一次，因此只产生一条迁移事件。
-	// 幂等重放不写事件、不装定时器，所以事件数和定时器数都是 1。
 	var changes int
 	for _, ev := range repo.EventsFor("race") {
 		if ev.Kind == EventTransition && ev.From == StateDetected && ev.To == StateConfirming {
@@ -280,12 +279,11 @@ func TestConcurrentWorkersOnlyOneWins(t *testing.T) {
 		}
 	}
 	if changes != 1 {
-		t.Fatalf("%d actual transitions, want exactly 1", changes)
+		t.Fatalf("%d transitions DETECTED->CONFIRMING, want exactly 1", changes)
 	}
 	if n := m.PendingTimers(); n != 1 {
 		t.Fatalf("pending timers = %d, want 1", n)
 	}
-	m.Close()
 }
 
 // TestConfirmationTimeout 覆盖「一直等不到确认」的超时路径。
@@ -293,12 +291,8 @@ func TestConfirmationTimeout(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
 	m, now := newTestMachine(t, repo)
-	if err := repo.Insert(ctx, newAlert("slow")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.OnDetected(ctx, "slow"); err != nil {
-		t.Fatal(err)
-	}
+
+	mustDetected(t, m, "slow")
 	*now = now.Add(time.Hour)
 	a, err := m.OnTimeout(ctx, "slow")
 	if err != nil {
@@ -307,38 +301,81 @@ func TestConfirmationTimeout(t *testing.T) {
 	if a.State != StateExpired {
 		t.Fatalf("state = %s, want EXPIRED", a.State)
 	}
+	m.Close()
 }
 
-// TestCleanupReturnsTimer 是「迁移后不清理会留下悬空定时器」的验收：
-// 每次成功迁移都返回一个可取消的定时器句柄，取消后不再触发回调。
-func TestCleanupReturnsTimer(t *testing.T) {
+// TestDuplicateDetectionIsIdempotent：at-least-once 投递下重复登记不报错、不重复推进。
+func TestDuplicateDetectionIsIdempotent(t *testing.T) {
 	ctx := context.Background()
 	repo := newMemoryRepo()
-	now := base
-	m := NewMachine(repo, func() time.Time { return now }, Options{ConfirmAfter: time.Minute})
-	if err := repo.Insert(ctx, newAlert("timer")); err != nil {
-		t.Fatal(err)
+	m, _ := newTestMachine(t, repo)
+	defer m.Close()
+
+	first := mustDetected(t, m, "dup")
+	second, err := m.Detected(ctx, newAlert("dup"))
+	if err != nil {
+		t.Fatalf("second Detected: %v", err)
 	}
-	fired := make(chan struct{}, 1)
-	m.OnTransition(func(a *Alert) {
-		if a.State == StateConfirming {
-			fired <- struct{}{}
-		}
-	})
-	if _, err := m.OnDetected(ctx, "timer"); err != nil {
-		t.Fatal(err)
+	if second.State != first.State {
+		t.Fatalf("state = %s, want %s (unchanged)", second.State, first.State)
 	}
+	if n := len(repo.EventsFor("dup")); n != 1 {
+		t.Fatalf("%d events, want 1", n)
+	}
+}
+
+// TestHooksAndTimersReleased：迁移回调被调用，Close 后定时器清空。
+func TestHooksAndTimersReleased(t *testing.T) {
+	ctx := context.Background()
+	repo := newMemoryRepo()
+	m, _ := newTestMachine(t, repo)
+
+	fired := make(chan State, 4)
+	m.OnTransition(func(a *Alert) { fired <- a.State })
+	mustDetected(t, m, "hook")
 	select {
-	case <-fired:
+	case s := <-fired:
+		if s != StateConfirming {
+			t.Fatalf("hook state = %s, want CONFIRMING", s)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("transition hook not called")
 	}
-	// 取消所有悬空定时器后，关闭机器不应 panic，也不应再回调。
+
 	if n := m.PendingTimers(); n != 1 {
 		t.Fatalf("pending timers = %d, want 1", n)
 	}
 	m.Close()
 	if n := m.PendingTimers(); n != 0 {
 		t.Fatalf("pending timers after Close = %d, want 0", n)
+	}
+	if _, err := m.OnConfirmation(ctx, "hook", 99); !errors.Is(err, ErrClosed) {
+		t.Fatalf("err after Close = %v, want ErrClosed", err)
+	}
+}
+
+// TestCanTransitionTable 是迁移表本身的验收（防止有人手滑放开终态）。
+func TestCanTransitionTable(t *testing.T) {
+	legal := [][2]State{
+		{StateDetected, StateConfirming},
+		{StateDetected, StateReorged},
+		{StateConfirming, StateConfirmed},
+		{StateConfirming, StateExpired},
+		{StateConfirming, StateReorged},
+		{StateConfirmed, StateFinalized},
+		{StateConfirmed, StateReorged},
+		{StateExpired, StateConfirmed},
+		{StateExpired, StateReorged},
+	}
+	for _, p := range legal {
+		if !CanTransition(p[0], p[1]) {
+			t.Fatalf("%s -> %s should be legal", p[0], p[1])
+		}
+	}
+	if !StateFinalized.Terminal() || !StateReorged.Terminal() {
+		t.Fatal("FINALIZED and REORGED must be terminal")
+	}
+	if StateConfirmed.Terminal() || StateExpired.Terminal() {
+		t.Fatal("CONFIRMED and EXPIRED must not be terminal")
 	}
 }

@@ -75,10 +75,10 @@ groups:
 
       # ---- 指标出口本身挂了（元监控）-------------------------
       - alert: MetricsEndpointDown
-        expr: up{job="chainvault-indexer"} == 0
+        expr: up{job=~"chainvault-.*"} == 0
         for: 2m
         labels:
           severity: warning
         annotations:
-          summary: "抓不到 chainvault 指标"
-          action: "确认索引器进程存活且 METRICS_ADDR 已在监听。"
+          summary: "抓不到 {{ $labels.job }} 的指标"
+          action: "确认该进程存活且对应的指标端口已在监听。"

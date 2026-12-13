@@ -11,6 +11,8 @@
 #   make test       跑单元测试
 #   make lint       静态检查(gofmt + go vet + golangci-lint 若已安装)
 #   make run        运行 monitor 程序
+#   make run-indexer 运行索引器(同进程带查询 API)
+#   make run-walletd 运行出金守护进程
 #   make migrate    执行数据库迁移
 #   make accounts   打印 geth dev 账户地址并写入本地 .env
 #   make rpc        手动发一条 JSON-RPC 请求
@@ -138,13 +140,20 @@ vet:
 	go vet ./...
 	@echo "✅ go vet 通过"
 
-## run: 运行 monitor 程序
-run:
-	go run ./cmd/monitor
+## run: 运行 monitor 程序(等价于 make run-monitor)
+run: run-monitor
 
-## run-indexer: 运行区块索引器(T6.2)
+## run-indexer: 运行区块索引器(同进程带查询 API)
 run-indexer:
 	go run ./cmd/indexer
+
+## run-monitor: 运行实时监控
+run-monitor:
+	go run ./cmd/monitor
+
+## run-walletd: 运行出金守护进程
+run-walletd:
+	go run ./cmd/walletd
 
 ## test-it: 跑集成测试(需要 make up 起的 postgres 与 geth)
 test-it:

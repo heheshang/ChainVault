@@ -4,6 +4,10 @@
 #   构建阶段: go1.27 官方镜像, 静态编译(CGO_ENABLED=0)
 #   运行阶段: distroless/static, 只含二进制 + ca-certificates + tzdata
 #
+# 三个进程(indexer/monitor/walletd)共用一份 Dockerfile,
+# 用 --build-arg TARGET=xxx 选择要构建的子命令与入口 ——
+# 依赖、基础镜像、最小权限用户的策略因此只有一处。
+#
 # 为什么用 distroless 而不是 alpine:
 #   - 没有包管理器、没有 shell, 攻击面最小;
 #   - 自带 ca-certificates, 出站 https 可用;
@@ -26,7 +30,7 @@ ARG TARGET=indexer
 RUN CGO_ENABLED=0 GOOS=linux go build \
       -trimpath \
       -ldflags="-s -w" \
-      -o /out/chainvault-${TARGET} ./cmd/${TARGET}
+      -o /out/chainvault ./cmd/${TARGET}
 
 # ------------------------------------------------------------
 FROM gcr.io/distroless/static-debian12:nonroot
@@ -38,5 +42,5 @@ COPY --from=build /out/ /app/
 # nonroot 用户(uid 65532), 以最小权限运行
 USER nonroot:nonroot
 
-# 默认入口: 索引器。部署时可通过 TARGET 构建其它子命令。
-ENTRYPOINT ["/app/chainvault-indexer"]
+# 入口固定为构建时选中的子命令(TARGET); 每个进程构建一个独立镜像。
+ENTRYPOINT ["/app/chainvault"]

@@ -1,39 +1,33 @@
-// Package metrics 是 ChainVault 的指标出口（蓝图 T9.1）。
+// Package metrics 是 ChainVault 的指标出口。
 //
-// # 六个指标，每个对应一个运维动作
+// # 每个指标对应一个运维动作
 //
-// 蓝图点名的是前四个，后两个是告警/节点链路的补充（缺了它们，
-// 前四个报警时值班的人无法区分钟到底慢在哪）：
+//	chainvault_broadcast_total{outcome}           广播次数        → 失败率升高时看节点/风控
+//	chainvault_alert_latency_seconds             告警→投递延迟   → 超阈值说明派发链路堵了
+//	chainvault_subscription_count                活跃订阅数      → 掉到 0 说明监听断了
+//	chainvault_chain_height{shard}               最新入库高度    → 长时间不涨说明索引器卡住
+//	chainvault_outbox_dispatch_total{result}     outbox 派发结果 → 区分「慢」还是「一直失败」
+//	chainvault_rpc_requests_total{method,outcome} RPC 调用       → 429 是不是我们自己打多了
 //
-//	chainvault_broadcast_total{outcome}        广播次数          → 失败率升高时看节点/风控
-//	chainvault_alert_latency_seconds          告警事件→投递延迟 → 超阈值说明派发链路堵了
-//	chainvault_subscription_count             活跃订阅数        → 掉到 0 说明监听断了
-//	chainvault_chain_height{shard}            最新入库高度      → 长时间不涨说明索引器卡住
-//	chainvault_outbox_dispatch_total{result}  outbox 派发结果   → 区分「慢」还是「一直失败」
-//	chainvault_rpc_requests_total{method,outcome} RPC 调用      → 429 是不是我们自己打多了
-//
-// 一个指标只在「它能让值班的人做一个动作」时才值得暴露。
-// 永远为 0、或者变化了也没人知道该干什么的指标，只会稀释真正的信号
-// （蓝图 T9.1 的自问：「一个指标如果不能对应一个运维动作，还值不值得暴露？」）。
+// 一个指标只在「它能让值班的人做一个动作」时才值得暴露。永远为 0、
+// 或者变化了也没人知道该干什么的指标，只会稀释真正的信号。
 //
 // # 标签基数必须受控
 //
 // 绝不要把地址、交易哈希、错误文本原文做成标签：取值空间近乎无限，
-// 每个不同的值都生成一条独立的时间序列，Prometheus 内存会被撑爆
-// （经典的「基数爆炸」事故）。
-//
-// 所以本包只允许【枚举型】标签：
+// 每个值都生成一条独立时间序列，Prometheus 内存会被撑爆（基数爆炸）。
+// 本包只允许枚举型标签：
 //
 //	outcome = success | failed | permanent
 //	result  = sent | retried | dead
 //	method  = eth_getLogs 等白名单方法名（固定集合，不是用户输入）
 //	shard   = 配置里的分片名（本来就只有几个）
 //
-// 需要区分「是哪个地址 / 哪笔交易」时，去看日志，不要看指标。
+// 需要区分「是哪个地址 / 哪笔交易」时去看日志，不要看指标。
 //
 // # 桶要按真实分布调
 //
-// Histogram 用默认的指数桶（1ms 起跳）时，告警延迟这种「几百毫秒到几分钟」
+// Histogram 用默认指数桶（1ms 起跳）时，告警延迟这种「几百毫秒到几分钟」
 // 的分布会全部落进最后几个桶，分位数被卡死。见 alertLatencyBuckets。
 package metrics
 

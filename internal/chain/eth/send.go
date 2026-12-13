@@ -218,9 +218,16 @@ func VerifyChainID(ctx context.Context, checker ChainIDChecker, expected int64) 
 }
 
 // SpeedUp 同 nonce、更高 gas（至少 +10%），重签重发。
-func SpeedUp(ctx context.Context, sender TxSender, reader ReceiptFetcher, orig *types.Transaction, key *ecdsa.PrivateKey, chainID int64, extraTip *big.Int) (*types.Transaction, error) {
+func SpeedUp(ctx context.Context, sender TxSender, orig *types.Transaction, key *ecdsa.PrivateKey, chainID int64, extraTip *big.Int) (*types.Transaction, error) {
 	if orig == nil {
 		return nil, fmt.Errorf("eth: nil original tx")
+	}
+	if key == nil {
+		return nil, fmt.Errorf("eth: nil private key")
+	}
+	// 只允许替换自己签出的交易：否则会用我们的 nonce 覆盖别人的交易。
+	if from, err := SenderFromTx(orig, chainID); err == nil && from != AddressFromKey(key) {
+		return nil, fmt.Errorf("eth: tx sender %s is not ours (%s)", from.Hex(), AddressFromKey(key).Hex())
 	}
 	tip := new(big.Int).Set(orig.GasTipCap())
 	if extraTip != nil && extraTip.Cmp(tip) > 0 {
@@ -261,9 +268,19 @@ func SpeedUp(ctx context.Context, sender TxSender, reader ReceiptFetcher, orig *
 }
 
 // Cancel 同 nonce、to=self、value=0、更高 gas。
-func Cancel(ctx context.Context, sender TxSender, reader ReceiptFetcher, orig *types.Transaction, key *ecdsa.PrivateKey, chainID int64, self *common.Address) (*types.Transaction, error) {
+func Cancel(ctx context.Context, sender TxSender, orig *types.Transaction, key *ecdsa.PrivateKey, chainID int64, self *common.Address) (*types.Transaction, error) {
 	if orig == nil {
 		return nil, fmt.Errorf("eth: nil original tx")
+	}
+	if key == nil {
+		return nil, fmt.Errorf("eth: nil private key")
+	}
+	if self == nil {
+		return nil, fmt.Errorf("eth: nil self address")
+	}
+	// 同 SpeedUp：只允许取消自己签出的交易。
+	if from, err := SenderFromTx(orig, chainID); err == nil && from != AddressFromKey(key) {
+		return nil, fmt.Errorf("eth: tx sender %s is not ours (%s)", from.Hex(), AddressFromKey(key).Hex())
 	}
 	tip := new(big.Int).Mul(orig.GasTipCap(), big.NewInt(110))
 	tip.Quo(tip, big.NewInt(100))

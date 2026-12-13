@@ -9,6 +9,54 @@ import (
 	"time"
 )
 
+// TestLastHashTracksTip 验证链尾哈希随追加变化，且空日志返回创世哈希。
+func TestLastHashTracksTip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close() //nolint:errcheck // 测试清理
+	if got := l.LastHash(); got != GenesisHash {
+		t.Fatalf("empty log LastHash = %q, want genesis", got)
+	}
+	e, err := l.Append(Entry{Actor: "a", Action: "act", Outcome: "allow"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l.LastHash(); got != e.Hash {
+		t.Fatalf("LastHash = %q, want %q", got, e.Hash)
+	}
+}
+
+// TestVerifyReaderMatchesVerifyFile 验证 reader 版本与文件版本结论一致。
+func TestVerifyReaderMatchesVerifyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.log")
+	l, _ := Open(path)
+	_, _ = l.Append(Entry{Actor: "a", Action: "act", Outcome: "allow"})
+	_ = l.Close()
+
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := VerifyReader(f); err != nil {
+		t.Fatalf("VerifyReader: %v", err)
+	}
+	// 篡改后再验证必须失败。
+	data, _ := os.ReadFile(path)
+	tampered := strings.Replace(string(data), "allow", "deny", 1)
+	if err := os.WriteFile(path, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f2, _ := os.Open(path)
+	defer func() { _ = f2.Close() }()
+	if err := VerifyReader(f2); err == nil {
+		t.Fatal("want tamper error from VerifyReader")
+	}
+}
+
 // TestAppendAndVerify 验证正常追加后整份日志可验证。
 func TestAppendAndVerify(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "audit.log")

@@ -4,15 +4,18 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/kiven/chain/vault/internal/audit"
 	"github.com/kiven/chain/vault/internal/risk"
 	"github.com/kiven/chain/vault/internal/wallet"
 )
@@ -109,6 +112,77 @@ func TestOutcomeOf(t *testing.T) {
 			t.Fatalf("outcomeOf(%v) = %q, want %q", c.err, got, c.want)
 		}
 	}
+}
+
+// TestReviewRiskEvent 验证复核接口：非法状态被拒、终态回写冲突。
+func TestReviewRiskEvent(t *testing.T) {
+	rec := &fakeReviewer{pending: []risk.Event{{RequestID: "r1"}}}
+	h := &handler{reviewer: rec, audit: mustAudit(t), logger: slog.New(slog.DiscardHandler)}
+
+	// 列表。
+	w := httptest.NewRecorder()
+	h.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/risk/pending?limit=5", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"count":1`) {
+		t.Fatalf("list: code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 非法状态。
+	w = httptest.NewRecorder()
+	h.routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/risk/review",
+		strings.NewReader(`{"request_id":"r1","state":"pending"}`)))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("bad state: code=%d", w.Code)
+	}
+
+	// 正常回写。
+	w = httptest.NewRecorder()
+	h.routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/risk/review",
+		strings.NewReader(`{"request_id":"r1","state":"approved","note":"ok"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("review: code=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// 终态再改 → 409。
+	rec.err = context.Canceled
+	w = httptest.NewRecorder()
+	h.routes().ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/risk/review",
+		strings.NewReader(`{"request_id":"r1","state":"rejected"}`)))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("second review: code=%d", w.Code)
+	}
+}
+
+// TestRoutesWithoutReviewer 验证没有持久化留痕时不暴露复核面。
+func TestRoutesWithoutReviewer(t *testing.T) {
+	h := &handler{audit: mustAudit(t), logger: slog.New(slog.DiscardHandler)}
+	w := httptest.NewRecorder()
+	h.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/risk/pending", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("code = %d, want 404", w.Code)
+	}
+}
+
+type fakeReviewer struct {
+	pending []risk.Event
+	err     error
+}
+
+func (f *fakeReviewer) ListPending(_ context.Context, _ int) ([]risk.Event, error) {
+	return f.pending, nil
+}
+
+func (f *fakeReviewer) ReviewEvent(_ context.Context, _ string, _ risk.ReviewState, _ string) error {
+	return f.err
+}
+
+func mustAudit(t *testing.T) *audit.Log {
+	t.Helper()
+	l, err := audit.Open(filepath.Join(t.TempDir(), "audit.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return l
 }
 
 // newRequest 构造带 JSON body 的 POST 请求。

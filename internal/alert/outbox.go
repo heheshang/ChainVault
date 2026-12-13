@@ -1,21 +1,21 @@
-// 本文件是 Transactional Outbox 派发器（蓝图 T8.3）。
+// 本文件是 Transactional Outbox 派发器。
 //
 // # 解决什么问题
 //
-// 「写库」和「发告警」是两个系统，两者不可能在一个事务里：
+// 「写库」和「发告警」是两个系统，不可能在一个事务里：
 //
-//	BEGIN; INSERT alert; COMMIT;  然后  sendToSlack()  ← 中间崩溃 = 告警丢失
-//	sendToSlack(); BEGIN; INSERT; COMMIT;             ← 发完崩溃 = 重复发送（且库里没记录）
+//	BEGIN; INSERT alert; COMMIT;  然后 sendToSlack()   ← 中间崩溃 = 告警丢失
+//	sendToSlack(); BEGIN; INSERT; COMMIT;              ← 发完崩溃 = 重复且库里没记录
 //
-// Outbox 模式：发消息的意图和业务数据在【同一个本地事务】里落库（outbox 表），
-// 再由一个独立的派发器读表、发送、标记已发。业务事务原子，投递变成
-// 【至少一次】（at-least-once），重复由接收方的幂等键吸收。
+// Outbox 模式：发消息的意图和业务数据在同一个本地事务里落库（outbox 表），
+// 再由独立派发器读表、发送、标记已发。业务事务保持原子，
+// 投递变成至少一次（at-least-once），重复由接收方的幂等键吸收。
 //
 // # 为什么是「至少一次」而不是「恰好一次」
 //
-// 发送和「标记已发」不可能原子：发送成功后、标记前崩溃 → 重启后重发。
-// 要恰好一次只能靠接收方去重（Slack 用 thread key，邮件用 Message-ID）。
-// 我们的责任是：幂等键稳定、重试不改变内容、重复发送可被识别。
+// 发送和「标记已发」不可能原子：发送成功、标记前崩溃 → 重启后重发。
+// 恰好一次只能靠接收方去重（Slack 用 thread key，邮件用 Message-ID）。
+// 我们的责任是：幂等键稳定、重试不改变内容、重复可被识别。
 //
 // # 多 worker 抢同一行：SKIP LOCKED + 租约
 //
@@ -26,8 +26,8 @@
 //	             ORDER BY id LIMIT n FOR UPDATE SKIP LOCKED)
 //	RETURNING *
 //
-// SKIP LOCKED 让每个 worker 拿到不同的行，不会排队等锁；
-// 租约兜住「worker 拿到行之后崩溃」的情况：租约过期后别的 worker 可以接手。
+// SKIP LOCKED 让每个 worker 拿到不同的行、不排队等锁；租约兜住
+// 「worker 拿到行之后崩溃」：租约过期后别的 worker 可以接手。
 //
 // # 有上限的指数退避
 //
@@ -249,7 +249,9 @@ func (d *Dispatcher) drain(ctx context.Context, worker string) (Stats, error) {
 			st.Dead++
 			d.logWarn("outbox: message dead", "id", m.ID, "kind", m.Kind, "err", err.Error())
 		default:
-			attempts := m.Attempts + 1
+			// Claim 已经把本次尝试计入 Attempts，这里不再 +1，
+			// 否则死信阈值会比配置早一轮触发。
+			attempts := m.Attempts
 			dead := attempts >= d.cfg.MaxAttempts
 			at := d.now().Add(d.backoff(attempts))
 			if dead {

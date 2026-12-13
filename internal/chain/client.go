@@ -1,54 +1,28 @@
 // Package chain 是 ChainVault 的「链访问用例层」。
 //
-// # 这个包站在哪一层
-//
 // 包内只有两样东西：
 //
 //  1. 业务语义的领域类型（Address / Transfer / TransferQuery）。
-//  2. 一个由【用例】拥有的窄接口 Client —— 它描述的是
-//     「我要从链上得到什么」，而不是「协议提供了什么」。
+//  2. 一个由用例拥有的窄接口 Client —— 它描述「我要从链上得到什么」，
+//     而不是「协议提供了什么」。
 //
-// 真正的节点访问实现不在这个包里，它在 internal/chain/eth（T3.2 起）。
-// 那边的实现包 import 这个包（实现满足接口），
-// 而这个包【不 import 任何链 SDK】（除非是纯类型转换所需的最小依赖）。
+// 节点访问实现在 internal/chain/eth：实现 import 本包，本包永不反向依赖。
 //
-// # 为什么接口定义在用例层，而不是实现旁边
+// # 为什么接口定义在用例层
 //
-// 「接口属于使用方」是 Go 社区的惯例（Effective Go「Interface{}」章），
-// 但真正值得讲清楚的是它在这个项目里解决了什么：
+//   - 防止接口被实现撑大：go-ethereum 有一百个 RPC 方法，接口跟着实现走就会变成它的镜像。
+//     接口放在使用方，用例只声明「我需要这 4 件事」。
+//   - 换节点厂商时边界不移动：只影响 internal/chain/eth，用例层一行不改。
+//   - 依赖方向单一：用例 → 接口 ← 实现，因此可测（注入 fake）、可替换、可扩展。
 //
-//  1. **防止接口被实现撑大。** 实现方（go-ethereum 封装）手里有一百个
-//     JSON-RPC 方法，如果接口跟着实现走，接口就会变成 go-ethereum 的镜像。
-//     接口放在用例层，谁用、谁说了算，用例只声明「我需要这 4 件事」。
-//
-//  2. **换节点厂商时，边界不移动。** 换供应商只影响 internal/chain/eth 内部，
-//     用例层一行不改。抽象的稳定性来自「谁来定义它」，而不是「它现在有几种实现」。
-//
-//  3. **依赖方向单一。** 用例 → 接口 ← 实现。实现可以换、可以加，
-//     但用例层永远不依赖任何具体实现，因此可测（注入 fake）、
-//     可替换（换厂商）、可扩展（加第二条链时新写一个实现即可）。
-//
-// # 4 个方法，只放业务真正要用的
-//
-//	Head              ≈ eth_blockNumber      （最新高度，用于固定快照）
-//	Balance           ≈ eth_getBalance       （某地址在某块高上的余额）
-//	Transfers         ≈ eth_getLogs + 解码   （区间内符合条件��转账）
-//	SubscribeTransfers≈ eth_subscribe        （区间内符合条件的转账流）
-//
-// 方法名一律用【业务动词】。文档 11.2 明确要求这一点：
-// 若把方法名写成 eth_getLogs / eth_getBalance，调用方读起来像在拼协议报文，
-// 业务语义被协议细节淹没；而 SubscribeTransfers 读起来就是「订阅转账」，
-// 与底层是不是以太坊、是 JSON-RPC 还是 WebSocket 无关。
-//
-// 同样地，接口签名里不出现 types.Log / common.Address / common.Hash 这类
-// 以太坊专有类型 —— 一旦出现，就等于把以太坊焊死在业务层（蓝图 T8.1 的坑）。
+// 方法名一律用业务动词（Head / Balance / Transfers / SubscribeTransfers），
+// 签名里也不出现 types.Log、common.Address 这类以太坊专有类型。
 //
 // # 显式区块号，不许 nil
 //
-// Balance 与 Transfers 的区块参数一律显式给出，没有「nil = 最新」的语义。
-// 理由见教程 7.2：链在两次查询之间会前进，
-// 「查 A 的最新余额」和「查 B 的最新余额」可能落在不同区块，
-// 拼出来的快照在时间点上是裂开的。需要「最新」就先取 Head，
+// Balance 与 Transfers 的区块参数一律显式给出，没有「nil = 最新」的语义：
+// 链在两次查询之间会前进，「查 A 的最新余额」与「查 B 的最新余额」可能落在
+// 不同区块，拼出来的快照在时间点上就是裂开的。需要「最新」就先取 Head，
 // 再把那个具体块高传下去。
 package chain
 
@@ -62,21 +36,15 @@ import (
 // 领域类型（业务语义，不含任何链 SDK 类型）
 // ============================================================
 
-// Address 是链上账户地址。
+// Address 是链上账户地址（规范化后的字符串："0x" 前缀 + 小写十六进制）。
 //
-// 用规范化后的字符串表示（"0x" 前缀 + 小写十六进制）。
-// 之所以不用 20 字节数组：地址在本项目里总是要落库、要进配置、
-// 要给人看，字符串形态直接可用，而数组形态在每个使用点都要转 hex。
-//
-// 规范化（NormalizeAddress）保证同一个地址只有一种写法，
-// 避免 "0xAbC" 与 "0xabc" 被当成两个账户。
+// 不用 20 字节数组：地址总是要落库、进配置、给人看，字符串形态直接可用。
+// 规范化保证同一个地址只有一种写法，避免 "0xAbC" 与 "0xabc" 被当成两个账户。
 type Address string
 
 // NormalizeAddress 规范化地址字符串：去空白、统一小写、补 "0x" 前缀。
 //
-// 规范化后仍不是合法地址的字符串不会被拒绝 —— 校验地址格式是
-// 入口层（配置/用户输入）的责任，本层假定地址已经被校验过，
-// 只保证「同一个地址只有一种写法」。
+// 不校验格式：那是入口层（配置/用户输入）的责任。本层只保证「同一地址只有一种写法」。
 func NormalizeAddress(s string) Address {
 	s = strings.TrimSpace(s)
 	s = strings.ToLower(s)
@@ -104,12 +72,14 @@ type Hash string
 // Normalized 返回自身规范化后的形式。
 func (h Hash) Normalized() Hash { return Hash(strings.ToLower(strings.TrimSpace(string(h)))) }
 
-// Transfer 是一条业务层的转账记录。
+// String 返回规范化后的哈希串（同时让 Hash 满足 fmt.Stringer，
+// 日志与告警正文里不会再出现 "0xABC" 与 "0xabc" 两种写法）。
+func (h Hash) String() string { return string(h.Normalized()) }
+
+// Transfer 是一条业务层的转账记录（不是原始日志）。
 //
-// 注意：这里是「转账」，不是「日志」。
-// 原始链上日志可能混着 Approval / Swap / Deposit 等事件，
-// 而业务只关心「谁转给谁、转了多少、什么时候」。
-// 把协议层的日志翻译成这个类型，是链访问实现层的责任。
+// 链上日志混着 Approval / Swap / Deposit 等事件，业务只关心
+// 「谁转给谁、转了多少、什么时候」。翻译是链访问实现层的责任。
 type Transfer struct {
 	// Token 是代币合约地址（原生币转账时为空）。
 	Token Address
@@ -117,12 +87,10 @@ type Transfer struct {
 	From Address
 	// To 是转入地址。
 	To Address
-	// Amount 是转账金额的【最小单位整数】（未做 decimals 换算）。
+	// Amount 是转账金额的最小单位整数（未做 decimals 换算）。
 	//
-	// 为什么保留最小单位整数：decimals 是代币自身的属性，
-	// 而接口层不应该假设调用方知道每个代币的精度。
-	// 需要人类可读金额请调用方按 decimals 换算
-	// （internal/evm.FormatAmount）。
+	// 保留整数是因为 decimals 属于代币自身，接口层不应假设调用方知道精度。
+	// 人类可读金额由调用方用 internal/evm.FormatAmount 换算。
 	Amount *big.Int
 	// TxHash 是发出这笔转账的交易哈希。
 	TxHash Hash
@@ -130,9 +98,9 @@ type Transfer struct {
 	Block uint64
 	// LogIndex 是该日志在区块内的下标。
 	//
-	// 与 TxHash 一起构成【唯一键】(tx_hash, log_index)：
-	// 一笔交易可以发出多条 Transfer 日志（批量转账、合约内部循环），
-	// 只按 tx_hash 去重会把它们压成一条，金额直接少算。
+	// 与 TxHash 一起构成唯一键 (tx_hash, log_index)：一笔交易可以发出多条
+	// Transfer 日志（批量转账、合约内循环），只按 tx_hash 去重会把它们压成
+	// 一条，金额直接少算。
 	LogIndex uint32
 }
 
@@ -163,17 +131,13 @@ type TransferQuery struct {
 // 用例层接口
 // ============================================================
 
-// Client 是用例层对链访问的窄接口。
+// Client 是用例层对链访问的窄接口（只含业务真正用到的 4 个方法）。
 //
-// 只包含业务真正用到的 4 个方法。刻意【不】包含：
+// 刻意不含 CodeAt / PendingNonceAt / TransactionByHash（当前用例用不到，
+// 接口一旦变宽就要维护它），也不含 SendRawTransaction：写链与读链的失败语义
+// 完全不同（写链要防双发、要管 nonce），混在一起会让上层分不清「重试是否安全」。
 //
-//   - CodeAt / PendingNonceAt / TransactionByHash：当前用例用不到，
-//     加进来就是"为了以后方便"，而接口一旦变宽就要维护它。
-//   - SendRawTransaction：写链与读链的失败语义完全不同
-//     （写链要防双发、要管 nonce），混在一个接口里会让上层
-//     分不清"重试安全"这件事。
-//
-// 实现方在 internal/chain/eth；用例层通过这个接口访问链。
+// 实现方在 internal/chain/eth。
 type Client interface {
 	// Head 返回当前链的最新区块高度。
 	//

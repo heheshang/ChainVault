@@ -1,34 +1,30 @@
-// 本文件是防篡改的审计日志（蓝图 T9.3：审计日志追加写 + 周期性哈希）。
+// 本文件是防篡改的审计日志（追加写 + 哈希链 + 周期性锚定）。
 //
 // # 为什么普通日志不能当审计
 //
-// 普通日志是「为了排查问题」写的：可以丢、可以采样、可以改级别、可以
-// 被 logrotate 删掉。审计日志回答的是另一个问题：
+// 普通日志是为排查问题写的：可以丢、可以采样、可以改级别、可以被 logrotate 删掉。
+// 审计日志回答的是另一个问题：
 //
 //	哪把密钥、什么时间、被谁用在了哪笔数据上？
 //
-// 这个问题在事后（纠纷、监管、内审）要有答案，所以它必须满足两条
-// 普通日志不需要满足的性质：
+// 这个问题在事后（纠纷、监管、内审）要有答案，所以它必须满足两条性质：
 //
-//  1. **追加写**：只能往后加，不能改也不能删。
-//  2. **可验证未被篡改**：有人改了历史记录，验证必须能发现。
+//  1. 追加写：只能往后加，不能改也不能删。
+//  2. 可验证未被篡改：有人改了历史记录，验证必须能发现。
 //
-// # 哈希链怎么做到「可验证」
+// # 哈希链怎么做到可验证
 //
-//	entry[0].hash = H(prev="#genesis"        || canonical(entry[0]))
-//	entry[n].hash = H(prev=entry[n-1].hash   || canonical(entry[n]))
+//	entry[0].hash = H(prev="#genesis"      || canonical(entry[0]))
+//	entry[n].hash = H(prev=entry[n-1].hash || canonical(entry[n]))
 //
-// 每条记录的哈希把上一条的哈希也吃进去，于是改动任何一条都会让
-// 它之后的所有哈希失配（像区块链，只是单机不需要共识）。
-//
-// 周期性把它「锚定」到外部（上链、异地存储）是防「整段重写」的：
-// 只存本地，攻击者可以重算整条链。锚定之后，重写历史就必须同时改外部锚点。
+// 每条记录的哈希都吃进上一条的哈希，改动任何一条都会让它之后的所有哈希失配。
+// 周期性地把最新哈希锚定到外部（上链、异地存储）才能防「整段重写」：
+// 只存本地的话，攻击者可以重算整条链。
 //
 // # 为什么 canonical 编码要自己写
 //
-// 不能用 json.Marshal(map)：map 的键顺序在 Go 里不保证（虽然当前实现排序，
-// 但那是实现细节）。哈希的输入必须逐字节确定，否则同一内容两次编码
-// 得到不同哈希，验证永远失败。这里字段按固定顺序写死。
+// 不能用 json.Marshal(map)：map 的键顺序不是规范保证的。哈希输入必须逐字节
+// 确定，否则同一内容两次编码得到不同哈希，验证永远失败。
 package audit
 
 import (
@@ -157,8 +153,15 @@ func lastEntry(path string) (Entry, error) {
 		return Entry{}, err
 	}
 	defer func() { _ = f.Close() }()
+	return verify(f)
+}
+
+// verify 逐条验证哈希链，返回最后一条合法记录。
+//
+// 不信任文件里写的最后一行，只信任「能验证到的最后一条」。
+func verify(r io.Reader) (Entry, error) {
 	var last Entry
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
 	seq := uint64(0)
 	prev := GenesisHash
@@ -251,38 +254,19 @@ func (l *Log) Close() error {
 //
 // 返回的错误精确指出第几条出问题：第几条被删、被改、被换顺序。
 func VerifyFile(path string) error {
-	_, err := lastEntry(path)
-	return err
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return VerifyReader(f)
 }
 
-// VerifyReader 验证任意 reader（用于把日志拷到别处后离线验证）。
+// VerifyReader 验证任意 reader（把日志拷到别处后离线验证，
+// 或对 live 文件做一次只读体检）。
 func VerifyReader(r io.Reader) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	seq := uint64(0)
-	prev := GenesisHash
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		e, err := parseEntry(line)
-		if err != nil {
-			return err
-		}
-		seq++
-		if e.Seq != seq {
-			return fmt.Errorf("audit: entry seq %d, want %d", e.Seq, seq)
-		}
-		if e.PrevHash != prev {
-			return fmt.Errorf("audit: entry %d prev_hash mismatch", e.Seq)
-		}
-		if ComputeHash(e) != e.Hash {
-			return fmt.Errorf("audit: entry %d hash mismatch (tampered)", e.Seq)
-		}
-		prev = e.Hash
-	}
-	return sc.Err()
+	_, err := verify(r)
+	return err
 }
 
 // ---- JSON 编解码（固定字段顺序，不依赖 encoding/json 的 map 顺序）----

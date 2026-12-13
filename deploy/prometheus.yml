@@ -4,7 +4,11 @@
 #   docker run --rm -p 9090:9090 -v "$PWD/deploy/prometheus.yml:/etc/prometheus/prometheus.yml" prom/prometheus
 #
 # 索引器侧先开指标端口:
-#   METRICS_ADDR=127.0.0.1:9091 go run ./cmd/indexer
+#   METRICS_ADDR=127.0.0.1:9090 go run ./cmd/indexer
+# 实时监控:
+#   MONITOR_METRICS_ADDR=127.0.0.1:9091 go run ./cmd/monitor
+# 出金守护:
+#   METRICS_ADDR=127.0.0.1:9092 go run ./cmd/walletd
 #
 # 为什么用 host.docker.internal 而不是 127.0.0.1:
 #   Prometheus 跑在容器里, 容器内的 127.0.0.1 是它自己。
@@ -23,10 +27,28 @@ scrape_configs:
     metrics_path: /metrics
     static_configs:
       - targets:
-          - host.docker.internal:9091
+          - host.docker.internal:9090
         labels:
           service: chainvault
           component: indexer
+
+  - job_name: chainvault-monitor
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - host.docker.internal:9091
+        labels:
+          service: chainvault
+          component: monitor
+
+  - job_name: chainvault-walletd
+    metrics_path: /metrics
+    static_configs:
+      - targets:
+          - host.docker.internal:9092
+        labels:
+          service: chainvault
+          component: walletd
 
   # Prometheus 自身的指标（可选, 用于确认抓取链路本身健康）
   - job_name: prometheus

@@ -1,12 +1,12 @@
-// 本文件是三通道告警分发（蓝图 T8.4）。
+// 本文件是多通道告警分发。
 //
-// # 三个通道
+// # 通道
 //
 //	webhook  Slack/飞书/Discord 等 incoming webhook（HTTP POST JSON）
-//	email    SMTP（一个通道，用一个激动人心的名字）
-//	log      兜底通道：结构化日志（开发/演练环境，以及所有通道都失败时）
+//	email    SMTP
+//	log      兜底：结构化日志（开发/演练环境，以及所有通道都失败时）
 //
-// # 通道选择：按严重度路由，而不是按「配了哪个就发哪个」
+// # 按严重度路由，而不是「配了哪个就发哪个」
 //
 // 严重度 → 通道集合的映射是配置（Routing），默认：
 //
@@ -14,24 +14,19 @@
 //	warning  → webhook, log
 //	info     → log
 //
-// 一个通道失败不阻塞其他通道：多通道的意义就是冗余，
-// 如果 webhook 挂了连邮件也不发，冗余就白做了。
-// 全部通道失败才返回错误 —— 这时 outbox 会重试整条消息
-// （幂等键保证已经成功的通道不会重复发）。
+// 一个通道失败不阻塞其他通道：多通道的意义就是冗余。全部失败才返回错误，
+// 这时 outbox 会重试整条消息（幂等键保证已成功的通道不会重复发）。
 //
-// # 为什么 webhook 要重试有限次，而邮件不重试
+// # 为什么本层不重试
 //
-// webhook 的重试由 outbox 统一负责（失败 → Reschedule），
-// 本文件内部不再叠加一层重试：两层重试相乘会让一次故障发出 N×M 条消息。
-// 所以 Dispatch 只做「一次尝试」，是否重试交给调用方（outbox 的 attempts）。
+// 重试由 outbox 统一负责（失败 → Reschedule）。两层重试相乘会让一次故障
+// 发出 N×M 条消息，所以 Dispatch 只做一次尝试，是否重试由调用方的 attempts 决定。
 //
 // # 幂等
 //
-// 每条消息带 idempotencyKey：
-//   - webhook 放进 JSON 字段与 X-Idempotency-Key 头；
-//   - 邮件放进 Message-ID 头（<key@chainvault>）。
-//
-// 接收方据此去重，弥补「至少一次」的重复。
+// 每条消息带 idempotencyKey：webhook 放进 JSON 字段与 X-Idempotency-Key 头，
+// 邮件放进 Message-ID 头（<key@chainvault>）。接收方据此去重，
+// 弥补「至少一次」投递带来的重复。
 package alert
 
 import (
@@ -258,11 +253,11 @@ func (e *EmailChannel) Deliver(ctx context.Context, msg Message) error {
 }
 
 // isPermanentSMTP 判断 SMTP 错误是否 5xx（永久）。
+//
+// net/smtp 不导出结构化的状态码，错误文本形如 "550 5.1.1 user unknown"，
+// 所以只能按前缀匹配。
 func isPermanentSMTP(err error) bool {
-	var protoErr interface{ Error() string }
-	_ = protoErr
 	s := err.Error()
-	// net/smtp 的错误文本形如 "550 5.1.1 user unknown"。
 	for code := 500; code < 600; code++ {
 		if strings.HasPrefix(s, fmt.Sprintf("%d ", code)) {
 			return true

@@ -1,44 +1,22 @@
-// Package eth 提供以太坊链访问的实现层（蓝图 T3.2）。
+// Package eth 是以太坊链访问的实现层。
 //
-// # 这个包站在哪一层
+// internal/chain 定义业务语义与窄接口（零 SDK 依赖），本包负责真正去链上读数据。
+// 依赖方向单向：eth → chain（只为复用 Address / Hash 类型），用例层永不依赖 eth。
 //
-// internal/chain 是【用例层】：定义业务语义的领域类型与窄接口 Client，
-// 不引任何链 SDK。internal/chain/eth 是【实现层】：真正去链上读数据。
+// # 为什么不用 ethclient，而是直接打 JSON-RPC
 //
-// 依赖方向：eth → chain（只为了复用领域类型 Address / Hash），
-// 用例层永远不依赖 eth。将来加第二条链（internal/chain/cosmos），
-// 用例层一行不改。
+// ethclient 的 BalanceAt 接受 *big.Int，其中 nil 表示「最新」。这正是资产快照
+// 出现裂缝的来源：查 A 时 nil 落在块 100，查 B 时 nil 落在块 101，
+// 拼出来的组合在时间点上不成立。本包的 API 一律要求显式 uint64 块高，
+// 「要最新」必须显式走 LatestSnapshot 先把块高固定下来。
 //
-// # 为什么不用 go-ethereum 的 ethclient，而是直接打 JSON-RPC
-//
-// ethclient.BalanceAt 的签名是 BalanceAt(ctx, addr, blockNumber *big.Int)，
-// 其中 **nil 表示"最新"**。这正是教程 7.2 反复警告的坑：
-//
-//	查 A 的余额（nil）→ 落在区块 100
-//	查 B 的余额（nil）→ 落在区块 101（链在这中间又前进了一个块）
-//	→ 拼出来的"资产快照"在时间点上是裂开的
-//
-// 本包的 API 一律用 **uint64 块高**，没有 nil 可传：
-// 想读"最新"，必须显式调用 LatestSnapshot(ctx) 先把块高固定下来，
-// 然后把这个具体块高传进后续每一次查询。
-//
-// 另一个原因是错误语义：链上「查不到这个历史状态」和「节点挂了」
-// 是两件完全不同的事，前者需要换归档节点，后者可以退避重试。
-// 走 internal/rpc 的错误翻译链（apperr.Translate）才能拿到这种分型；
-// ethclient 返回的是原始 error，语义要在每个调用点重新猜一遍。
+// 另一个原因是错误分型：「历史状态被裁剪」与「节点挂了」是两件事，
+// 前者换归档节点、后者退避重试。走 internal/rpc 的翻译链（apperr.Translate）
+// 才能拿到这种区分，而 ethclient 只给原始 error。
 //
 // # 协议边界
 //
-// 本包是全仓库唯一直接拼 JSON-RPC 方法名的地方（internal/rpc 之下）。
-// 方法名（eth_getBalance 等）只出现在本文件；用例层只看到业务动词。
-//
-// # 归档节点
-//
-// 读历史状态（余额 / code / nonce）要求节点【保留】了那个区块的状态。
-// 普通全节点会把老状态裁剪掉（pruned），此时节点会返回
-// "missing trie node" 之类的错误 —— 本包把它翻译成
-// apperr.ErrStateUnavailable，调用方据此判断"需要换归档节点"，
-// 而不是无脑重试（重试一万次也是同样结果）。
+// 本包是全仓库唯一直接拼 JSON-RPC 方法名的地方。用例层只看到业务动词。
 package eth
 
 import (
@@ -137,10 +115,8 @@ func (r *Reader) WithBatch(batch BatchCaller) *Reader {
 
 // Head 返回当前链的最新区块高度。
 //
-// 这是 chain.Client.Head 的同义方法（保留 Head 以便将来实现该接口）。
-//
-// 坑：Head 返回后链还会继续前进。所以拿到 Head 之后必须把它当作
-// 具体块高传下去，不能在下一次查询时又变成"最新"。
+// 返回后链还会继续前进：拿到它就要当作具体块高传下去，
+// 不要在下一次查询时又要求「最新」。
 func (r *Reader) Head(ctx context.Context) (uint64, error) {
 	return r.BlockNumber(ctx)
 }
@@ -230,17 +206,14 @@ func (r *Reader) NonceAt(ctx context.Context, addr chain.Address, block uint64) 
 	return uint64(n), nil
 }
 
-// PendingNonceAt 返回地址在【pending】状态下的 nonce。
+// PendingNonceAt 返回地址在 pending 状态下的 nonce。
 //
-// 这是本包唯一不带块号的方法 —— "pending" 本身就是链的待处理状态，
-// 它没有对应的区块高度，语义上无法固定。
+// 这是本包唯一不带块号的方法：pending 本身就是「待处理」，没有对应的区块高度。
+// 需要时间点一致的数据（资产快照、审计取证）时用 NonceAt；
+// 只有「给下一笔交易算 nonce」这种本来就要看 mempool 的场景才用这个。
 //
-// 因此：需要时间点一致的数据（资产快照、审计取证）时用
-// NonceAt(ctx, addr, block)；只有"给下一笔交易算 nonce"这种
-// 本来就要看 mempool 的场景才用 PendingNonceAt。
-//
-// 坑：同一笔交易替换（replacement）会让 pending nonce 与已上链 nonce
-// 不一致，判断"某笔交易是不是已经上链"不能只看 pending nonce。
+// 注意替换交易（RBF）会让 pending nonce 与已上链 nonce 不一致，
+// 所以「某笔交易是否上链」不能只看 pending nonce。
 func (r *Reader) PendingNonceAt(ctx context.Context, addr chain.Address) (uint64, error) {
 	a, err := normalizeAddress(addr)
 	if err != nil {
@@ -277,22 +250,43 @@ func (r *Reader) TransactionByHash(ctx context.Context, hash chain.Hash) (*Trans
 	return decodeTransaction(raw)
 }
 
+// TransactionRaw 按哈希取已签名的原始交易（RLP 字节）。
+//
+// 依赖节点的 eth_getRawTransactionByHash（geth 等主流实现支持）；
+// 不支持该方法的节点会返回错误，调用方应回退到「由调用方提供原始交易」。
+// 交易未上链时也可查到（仍在池里）。
+func (r *Reader) TransactionRaw(ctx context.Context, hash chain.Hash) ([]byte, error) {
+	h, err := normalizeHash(hash)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := r.call(ctx, "eth_getRawTransactionByHash", h)
+	if err != nil {
+		return nil, apperr.Wrap(err, "eth: raw transaction by hash")
+	}
+	var s *string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, apperr.Wrap(err, "eth: decode raw transaction")
+	}
+	if s == nil {
+		return nil, fmt.Errorf("%w: hash not known to node", apperr.ErrTransactionNotFound)
+	}
+	return hexutil.Decode(*s)
+}
+
 // ============================================================
 // 快照
 // ============================================================
 
-// Snapshot 是一个【时间点固定】的只读视图。
+// Snapshot 是一个时间点固定的只读视图。
 //
-// 它持有创建时确定的块高，之后所有查询都强制使用这个块高。
-// 这就是"一次调用内固定同一个块号"的落地形式：
+// 它持有创建时确定的块高，之后所有查询都强制使用这个块高：
 //
 //	snap, _ := reader.LatestSnapshot(ctx)
 //	b1, _ := snap.BalanceAt(ctx, addrA)
 //	b2, _ := snap.BalanceAt(ctx, addrB)
-//	b3, _ := snap.BalanceAt(ctx, addrC)
-//	→ 三次查询一定落在同一个区块，数据时间点一致
 //
-// Snapshot 是不可变的：想看更新的状态就再取一个新快照。
+// 三次查询一定落在同一个区块。快照不可变：要看更新的状态就再取一个。
 type Snapshot struct {
 	// Block 是本快照固定的区块高度。
 	Block uint64
@@ -300,13 +294,11 @@ type Snapshot struct {
 	reader *Reader
 }
 
-// LatestSnapshot 取当前最新高度，生成一个固定在该高度上的快照。
+// LatestSnapshot 取当前最新高度并生成固定在该高度上的快照。
 //
-// 这是本包唯一的"要最新"入口。它显式存在，就是为了替代
-// "传 nil 让节点自己决定" 这种写法 —— 后者会让一组查询落在不同区块。
-//
-// 坑：拿到快照后链会继续前进。快照里的数据会越来越"旧"，
-// 但【一致】。要一致就别怕旧，要新鲜就重新取快照。
+// 这是本包唯一的「要最新」入口，它显式存在就是为了替代
+// 「传 nil 让节点自己决定」—— 后者会让一组查询落在不同区块。
+// 快照里的数据会越来越旧，但始终一致；要新鲜就重新取快照。
 func (r *Reader) LatestSnapshot(ctx context.Context) (*Snapshot, error) {
 	block, err := r.BlockNumber(ctx)
 	if err != nil {
@@ -341,16 +333,13 @@ func (s *Snapshot) NonceAt(ctx context.Context, addr chain.Address) (uint64, err
 	return s.reader.NonceAt(ctx, addr, s.Block)
 }
 
-// BalancesAt 读取多个地址在本快照块高上的余额。
+// BalancesAt 读取多个地址在本快照块高上的余额（同一块高，构成自洽快照）。
 //
-// 全部查询都钉在同一个块高上，因此结果构成一个自洽的资产快照。
+// 有批量能力时走 batch：延迟不随地址数线性增长。没有时退化为顺序调用 ——
+// 这是明确的能力差异，不是静默的「优化」。
 //
-// 有批量能力时（Reader 挂了 BatchCaller）走批量：延迟不再随地址数线性增长。
-// 没有批量能力时退化为顺序调用 —— 这不是静默的"优化"，而是明确的能力差异：
-// 顺序调用只需要单次调用能力，测试与降级场景都能用。
-//
-// 坑：批量不是越大越好，会撞响应体上限；且批量元素的错误是【逐元素】的，
-// 不逐个检查就会把失败当成"余额 0"。详见 batch.go。
+// 注意批量元素的错误是逐元素的：不逐个检查就会把失败当成「余额 0」，
+// 详见 batch.go。
 func (s *Snapshot) BalancesAt(ctx context.Context, addrs []chain.Address) (map[chain.Address]*big.Int, error) {
 	if s.reader != nil && s.reader.batch != nil {
 		return s.reader.BalancesAt(ctx, addrs, s.Block)
@@ -386,15 +375,10 @@ func encodeBlock(block uint64) string {
 	return hexutil.EncodeUint64(block)
 }
 
-// call 是所有 RPC 调用的唯一出口。
+// call 是所有 RPC 调用的唯一出口，顺带做一次领域错误翻译。
 //
-// 出错时在这里做一次领域翻译：调用方（internal/rpc.Client）通常已经
-// 翻译过，但 Caller 是接口，测试里注入的 fake 可能直接返回原始错误。
-// 翻译一次而不是每次，是为了让"调用方已翻译"和"调用方没翻译"
-// 两种情况得到同样的领域语义。
-//
-// 已翻译过的错误（apperr.KindOf 能识别）原样保留 —— 二次翻译会把
-// KindNodeUnavailable 降级成 KindUnknown，因为翻译只认错误文本。
+// 幂等：已经带 Kind 的错误原样返回。二次翻译会把 KindNodeUnavailable
+// 降级成 KindUnknown，因为翻译只认错误文本。
 func (r *Reader) call(ctx context.Context, method string, params ...any) (json.RawMessage, error) {
 	if r.caller == nil {
 		return nil, errors.New("eth: reader has no rpc caller")

@@ -1,108 +1,35 @@
-// 本文件实现链上日志的实时订阅与断线自动重订阅（蓝图 T4.1）。
+// 本文件实现链上日志的实时订阅与断线自动重订阅。
 //
-// # 这个文件解决什么问题
+// # 它站在用例层与节点之间
 //
-// 用例层要的是「订阅满足条件的转账流」（internal/chain.Client.SubscribeTransfers），
-// 而节点侧只有「订阅某个过滤条件下的日志流」（eth_subscribe / logs）。
-// 本文件站在两者之间，做三件事：
-//
-//  1. 把业务筛选条件（代币合约 / 转出方 / 转入方）翻译成 ethereum.FilterQuery；
-//  2. 把节点侧的日志流翻译成业务层的 chain.Transfer 流；
-//  3. 处理最麻烦的一件事：【连接会断】——断线后必须自动重订阅，
-//     而重订阅不是「在同一个连接上再订阅一次」，是【重新建立一条连接】。
+//  1. 把业务筛选条件（代币 / 转出方 / 转入方）翻译成 ethereum.FilterQuery；
+//  2. 把节点侧的日志流翻译成 chain.Transfer 流；
+//  3. 处理最麻烦的一件事：连接会断，且给了 ethclient 的 client 断了就不能用。
 //
 // # 为什么重订阅必须重新拨号
 //
-// go-ethereum 的 ethclient.Client 绑定一条 WebSocket 连接。
-// 这条连接一旦断开（节点重启、网络抖动、负载均衡器回收空闲连接），
-// client 就永久不可用 —— 它没有内置的自动重连。
-// 底层 rpc.Client 的 dispatch goroutine 在连接断开时退出，
-// 之后所有请求都会立刻返回 "client is closed"。
-//
-// 所以「重订阅」实际是三步：重新 Dial → 重新 SubscribeFilterLogs → 重新消费。
-// 任何一步失败都要退避后重来，而不是原地重试同一个 client。
+// go-ethereum 的 ethclient.Client 绑定一条 WebSocket 连接，没有内置重连。
+// 断开后底层 rpc.Client 的 dispatch goroutine 退出，之后所有请求都返回
+// "client is closed"。所以「重订阅」实际是三步：Dial → SubscribeFilterLogs
+// → 消费，任何一步失败都退避后从 Dial 重来。
 //
 // # sub.Err() 必须消费
 //
-// ethereum.Subscription.Err() 返回一个 channel：连接断开时节点侧（或客户端侧）
-// 会往里写一个错误。这个 channel 的容量是 1，且【只有一次机会】。
+// ethereum.Subscription.Err() 的 channel 容量是 1 且只有一次机会。
+// 不读它就永远发现不了断线，程序会安静地「假装还在监听」——
+// 表现为监控界面上什么都不来，而进程活着、日志没报错。
 //
-// 坑（本题点名的坑）：
+// # 取消时的收尾顺序
 //
-//   - 不读 sub.Err()：你永远不知道订阅已经断了，程序会安静地"假装还在监听"，
-//     表现为「监控界面上什么都不来，但进程活着、日志没报错」。
-//     这比直接崩溃更难查 —— 因为它没有任何错误信号。
-//   - 读了但不复位重订阅：订阅不会自己复活，必须显式重建。
+// 先 Close 连接（forward goroutine 立刻退出）→ 再 Unsubscribe
+// （此时是瞬时操作）→ 最后等 relay 退出。顺序反了，Unsubscribe 会发
+// 一次 server-side 请求，节点已挂时要白等 10 秒。
 //
-// 本文件在一个 goroutine 里 select sub.Err()，收到错误即走重连路径。
+// # 早过滤
 //
-// # ctx 取消后 goroutine 必须全部退出
-//
-// 订阅涉及三个 goroutine（见 pump）：
-//
-//   - go-ethereum 内部的转发 goroutine（ClientSubscription.forward）
-//   - 本包的 relay goroutine（日志 → out）
-//   - 本包的 pump goroutine（等待 ctx.Done / sub.Err()）
-//
-// 只让 pump 退出是不够的：relay 会阻塞在 out <- lg 上（下游没人消费），
-// go-ethereum 的 forward 会阻塞在 sub.channel <- 上。
-// 所以取消时必须：先 Close 连接（让 forward 的 channel 断开）→ 再 Unsubscribe
-// （让 Err channel 关闭）→ 最后等 relay 退出（用 WaitGroup 断言）。
-//
-// 顺序不能反：先 Unsubscribe 会触发一次 server-side eth_unsubscribe 请求，
-// 它自带 10 秒超时，节点已经挂了的情况下这一步会白等 10 秒；
-// 先 Close 则连接立刻断，forward 立即退出，Unsubscribe 变成瞬时操作。
-//
-// # 早过滤（性能的关键）
-//
-// 监听【全链】的所有 Transfer 事件，事件量是每分钟几万到几十万条级别。
-// 每一条都要走一遍 JSON 解码 + big.Int 运算 + channel 传递。
-//
-// 所以过滤必须尽量【早】：
-//
-//  1. 节点侧过滤：地址（合约地址）写进 FilterQuery.Addresses，
-//     事件类型写进 FilterQuery.Topics[0]。这是最便宜的一层 ——
-//     节点只推送匹配的日志，其余的在节点侧就被丢掉了。
-//  2. 应用侧过滤：金额阈值（>= 阈值）在这里做，因为节点不知道你的业务阈值。
-//
-// 本包的地址过滤是【必须】的：没有地址过滤就等于监听全链，
-// 而全链 Transfer 的推送量足以让单机打满 CPU 与带宽。
-//
-// # 自问：监听全链 vs 监听特定地址，资源差在哪几个维度？
-//
-// 差别不是一个数量级，而是【五个维度同时劣化】：
-//
-//  1. 事件量（最直接）：
-//     全链 = 每分钟几万~几十万条 Transfer 日志；
-//     单地址 = 该地址实际参与的交易数，可能是 0 条/天。
-//     这一项直接决定 CPU、内存分配速率、下游 channel 的吞吐需求。
-//
-//  2. 网络带宽与节点侧压力：
-//     一条 Transfer 日志约 300~500 字节（topics 3 个 + data 32 字节 + 元数据）。
-//     10 万条/分钟 ≈ 0.6 MB/s 起步，而且这是【持续稳定带宽】，
-//     不是突发流量 —— 长连接场景下它是固定成本。
-//     节点侧同样要为每个订阅者做过滤与推送，全链订阅会显著加重节点负担。
-//
-//  3. 节点侧过滤成本的位置不同：
-//     监听特定地址时，节点可以用地址索引快速定位候选日志；
-//     监听全链时，节点必须扫描区块里的【全部】日志，再逐条比对 topics。
-//     也就是说，全链订阅把成本从「你的进程」转移到了「节点的扫描路径」，
-//     而节点是要同时服务很多订阅者的。
-//
-//  4. 下游存储与索引：
-//     全链流意味着你的索引器要为每条事件建索引、写库。
-//     即使事件量是单地址的 1000 倍，磁盘与索引写入成本也是 1000 倍，
-//     而且这些数据大部分【根本没人查询】（99.999% 的转账与你无关）。
-//
-//  5. 业务噪声与告警疲劳：
-//     全链流会让「阈值告警」淹没在全链噪声里 —— 大额交易确实多，
-//     但多到没人看就等于没有告警。单地址监听让信号密度可控。
-//
-// 反过来，全链监听有且只有一个不可替代的价值：【不会漏】。
-// 如果你需要「链上任何一笔超过阈值的转账」都告警（比如做合规监管），
-// 那全链是唯一选择 —— 此时必须靠节点侧过滤 topics[0]（Transfer 事件）
-// 把非 Transfer 日志挡掉，并把金额阈值放到尽可能靠下游的位置，
-// 用「早过滤 + 丢弃」而不是「全量收集」。
+// 全链 Transfer 是每分钟数万到数十万条，每一条都要 JSON 解码 + big.Int 运算。
+// 所以过滤尽量早：合约地址与 topics[0] 交给节点（最便宜），
+// 金额阈值在应用侧（节点不认识业务阈值）。没有地址过滤就等于监听全链。
 package eth
 
 import (
@@ -744,12 +671,13 @@ func (s *Subscriber) decodeTransfer(lg types.Log) (chain.Transfer, bool) {
 		return chain.Transfer{}, false
 	}
 	return chain.Transfer{
-		Token:  chain.NormalizeAddress(lg.Address.Hex()),
-		From:   chain.NormalizeAddress(from.Hex()),
-		To:     chain.NormalizeAddress(to.Hex()),
-		Amount: value,
-		TxHash: chain.Hash(lg.TxHash.Hex()),
-		Block:  lg.BlockNumber,
+		Token:    chain.NormalizeAddress(lg.Address.Hex()),
+		From:     chain.NormalizeAddress(from.Hex()),
+		To:       chain.NormalizeAddress(to.Hex()),
+		Amount:   value,
+		TxHash:   chain.Hash(lg.TxHash.Hex()),
+		Block:    lg.BlockNumber,
+		LogIndex: uint32(lg.Index),
 	}, true
 }
 

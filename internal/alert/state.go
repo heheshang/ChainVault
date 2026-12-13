@@ -1,38 +1,8 @@
-// 本文件是告警状态机（蓝图 T8.2）。
+// Package alert 提供告警的状态机、Transactional Outbox 与多通道路由。
 //
-// # 状态与边
-//
-//	DETECTED ──► CONFIRMING ──► CONFIRMED ──► FINALIZED
-//	   │             │              │
-//	   │             ├──► EXPIRED   └──► REORGED
-//	   └─────────────┴──► REORGED
-//
-// 每条边都必须回答两个问题（蓝图原话）：
-//
-//	谁触发？    CONFIRMING：检测进程发现交易后立即启动确认窗口
-//	            CONFIRMED ：确认数达到 N（MaxConfirm）
-//	            FINALIZED ：超过 finality 时间窗
-//	            EXPIRED   ：确认窗口超时仍等不到 N 个确认
-//	            REORGED   ：索引器发现该块被重组（block hash 变化）
-//	触发后谁清理？  每次迁移返回一个 Timer 句柄，调用方（或状态机自身
-//	            的定时器表）负责取消上一个状态的悬空定时器；Close 取消全部。
-//
-// # 为什么迁移必须是 DB 条件更新
-//
-// 两个进程（或多个 worker）可能同时看到同一条告警并尝试推进它：
-//
-//	UPDATE alerts SET state = $to WHERE dedup_key = $k AND state = $from
-//
-// 行数为 0 就说明「别人先改了」，本 worker 安静退出。没有这个 WHERE，
-// 两个 worker 会各自推送一次 CONFIRMED，告警重复、撤回也重复。
-// 这就是乐观锁：不锁行，只让后到的写入自然失败。
-//
-// # 为什么「撤回告警」是独立事件而不是给原告警打标
-//
-// 告警已经发出去、已经有人行动（冻结/打电话）。撤回需要【主动通知】
-// 收到过原告警的人，而不是等他们下次查询时才发现状态变了。
-// 独立事件（EventRetract）是一条可以走同一 outbox 投递的新消息，
-// 在原告警上打标只改数据库，没人会看到。
+// 状态机负责回答「这条告警现在可信到什么程度」，Outbox 负责「消息一定能发出去」。
+// 两者共同的前提是：状态迁移与事件落库必须在同一个事务里完成，
+// 因此 Repo 接口只暴露一个 Transit 方法，而不是让调用方自己拼两步。
 package alert
 
 import (
@@ -61,16 +31,20 @@ const (
 	StateExpired State = "EXPIRED"
 )
 
-// transitions 是合法迁移表。不在表里的一律拒绝。
+// transitions 是合法迁移表；不在表里的一律拒绝。
 //
-// DETECTED 可以直接到 REORGED：交易在确认前就被重组掉是最常见的情况。
+//	DETECTED   → CONFIRMING | REORGED
+//	CONFIRMING → CONFIRMED  | EXPIRED | REORGED
+//	CONFIRMED  → FINALIZED  | REORGED
+//	EXPIRED    → CONFIRMED  | REORGED   （对账后可能补确认，也可能撤回）
+//	FINALIZED / REORGED 是终态；同一 dedup_key 不复活，新交易走新 key。
 var transitions = map[State][]State{
 	StateDetected:   {StateConfirming, StateReorged},
 	StateConfirming: {StateConfirmed, StateExpired, StateReorged},
 	StateConfirmed:  {StateFinalized, StateReorged},
 	StateFinalized:  {},
-	StateReorged:    {},                             // 终态：同一 dedup_key 不复活，新的交易走新 key
-	StateExpired:    {StateReorged, StateConfirmed}, // 对账后可能补确认，也可能撤回
+	StateReorged:    {},
+	StateExpired:    {StateReorged, StateConfirmed},
 }
 
 // CanTransition 判断 from → to 是否合法。
@@ -83,31 +57,36 @@ func CanTransition(from, to State) bool {
 	return false
 }
 
-// ============================================================
-// 错误
-// ============================================================
+// Terminal 报告状态是否已终结（不再接受迁移）。
+func (s State) Terminal() bool { return len(transitions[s]) == 0 }
 
+// 告警相关错误。
 var (
 	// ErrNotFound 表示告警不存在。
 	ErrNotFound = errors.New("alert: not found")
-	// ErrDuplicate 表��� dedup_key 已存在。
+	// ErrDuplicate 表示 dedup_key 已存在。
 	ErrDuplicate = errors.New("alert: duplicate dedup key")
 	// ErrIllegalTransition 表示状态迁移非法。
 	ErrIllegalTransition = errors.New("alert: illegal state transition")
 	// ErrConflict 表示乐观锁失败：另一个 worker 先改了状态。
 	ErrConflict = errors.New("alert: state changed by another worker")
+	// ErrClosed 表示状态机已关闭。
+	ErrClosed = errors.New("alert: machine is closed")
 )
-
-// ============================================================
-// 模型
-// ============================================================
 
 // Alert 是一条告警。
 type Alert struct {
-	DedupKey  string
-	Address   string
-	TxHash    string
-	Amount    string
+	DedupKey string
+	Address  string
+	TxHash   string
+	Amount   string
+	// BlockNumber 是产生告警的区块高度（确认数 = head - BlockNumber + 1）。
+	BlockNumber uint64
+	// BlockHash 是该高度的区块哈希，用于判断这条告警是不是还在主链上。
+	//
+	// 只记高度是不够的：重组后同一高度会有一个新块，
+	// 「高度还在」不代表「我们告警的那笔转账还在」。
+	BlockHash string
 	State     State
 	CreatedAt time.Time
 	UpdatedAt time.Time
@@ -119,11 +98,11 @@ type EventKind string
 const (
 	// EventTransition 状态迁移。
 	EventTransition EventKind = "transition"
-	// EventRetract 撤回（重组时发给收到过原告警的人）。
+	// EventRetract 撤回（重组时主动通知收到过原告警的人）。
 	EventRetract EventKind = "retract"
 )
 
-// Event 是一条状态事件（落 alerts_events / outbox）。
+// Event 是一条状态事件（落 alert_events，并由 outbox 投递）。
 type Event struct {
 	DedupKey string
 	Kind     EventKind
@@ -134,16 +113,18 @@ type Event struct {
 }
 
 // Repo 是状态机需要的持久化能力。
+//
+// Transit 把「条件更新」与「写迁移事件」绑成一个原子操作，
+// 因为分开做会出现「状态改了但事件没写」的窗口 —— 那条告警就再也
+// 不会被投递，也不会出现在审计里。
 type Repo interface {
 	// Insert 新建告警（dedup_key 唯一）。
 	Insert(ctx context.Context, a *Alert) error
-	// Transition 是条件更新：仅当当前状态为 from 时改为 to。
-	// 返回 false 表示状态已被别人改走（不是错误）。
-	Transition(ctx context.Context, dedupKey string, from, to State) (bool, error)
 	// Get 读取告警。
 	Get(ctx context.Context, dedupKey string) (*Alert, error)
-	// AppendEvent 追加事件（与迁移同事务由实现保证）。
-	AppendEvent(ctx context.Context, ev Event) error
+	// Transit 仅当当前状态为 from 时改为 to，并在同一事务里写事件。
+	// 返回 false 表示状态已被别人改走（不是错误）。
+	Transit(ctx context.Context, dedupKey string, from, to State, ev Event) (bool, error)
 }
 
 // Options 是状态机参数。
@@ -156,7 +137,20 @@ type Options struct {
 	MaxConfirm uint64
 }
 
-// Timer 是一个可取消的定时器句柄（迁移后由调用方或 Close 清理）。
+func (o Options) withDefaults() Options {
+	if o.MaxConfirm == 0 {
+		o.MaxConfirm = 12
+	}
+	if o.ConfirmAfter <= 0 {
+		o.ConfirmAfter = 2 * time.Minute
+	}
+	if o.FinalAfter <= 0 {
+		o.FinalAfter = 10 * time.Minute
+	}
+	return o
+}
+
+// Timer 是一个可取消的定时器句柄。
 type Timer struct {
 	cancel chan struct{}
 	once   sync.Once
@@ -172,7 +166,7 @@ func (t *Timer) Stop() {
 
 // Machine 是告警状态机。
 //
-// 并发安全：所有迁移都走 Repo 的条件更新，本对象只持有定时器表。
+// 并发安全：状态本身靠 Repo 的条件更新保证，本对象只持有定时器表与回调。
 type Machine struct {
 	repo  Repo
 	now   func() time.Time
@@ -189,16 +183,7 @@ func NewMachine(repo Repo, now func() time.Time, opts Options) *Machine {
 	if now == nil {
 		now = time.Now
 	}
-	if opts.MaxConfirm == 0 {
-		opts.MaxConfirm = 12
-	}
-	if opts.ConfirmAfter <= 0 {
-		opts.ConfirmAfter = 2 * time.Minute
-	}
-	if opts.FinalAfter <= 0 {
-		opts.FinalAfter = 10 * time.Minute
-	}
-	return &Machine{repo: repo, now: now, opts: opts, timers: map[string]*Timer{}}
+	return &Machine{repo: repo, now: now, opts: opts.withDefaults(), timers: map[string]*Timer{}}
 }
 
 // OnTransition 注册迁移回调（推送、指标）。
@@ -226,106 +211,41 @@ func (m *Machine) Close() {
 	}
 }
 
-// move 执行一次迁移：校验合法性 → 条件更新 → 写事件 → 清理/安装定时器 → 回调。
-func (m *Machine) move(ctx context.Context, dedupKey string, to State, note string) (*Alert, error) {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil, errors.New("alert: machine is closed")
+// Detected 登记一条新告警并立即启动确认窗口（DETECTED → CONFIRMING）。
+//
+// 重复登记（dedup_key 已存在）不是错误：实时流与补扫会重复投递同一笔转账，
+// 调用方不该为此写去重逻辑。返回的 Alert 是库里已有的那条。
+func (m *Machine) Detected(ctx context.Context, a *Alert) (*Alert, error) {
+	a.State = StateDetected
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = m.now()
 	}
-	m.mu.Unlock()
-
-	cur, err := m.repo.Get(ctx, dedupKey)
-	if err != nil {
+	a.UpdatedAt = a.CreatedAt
+	switch err := m.repo.Insert(ctx, a); {
+	case err == nil:
+	case errors.Is(err, ErrDuplicate):
+		existing, getErr := m.repo.Get(ctx, a.DedupKey)
+		if getErr != nil {
+			return nil, getErr
+		}
+		if existing.State == StateDetected {
+			// 落库与推进之间崩溃：补上推进，仍然幂等。
+			return m.move(ctx, a.DedupKey, StateConfirming, "confirmation window started")
+		}
+		return existing, nil
+	default:
 		return nil, err
 	}
-	from := cur.State
-	if from == to {
-		return cur, nil // 幂等：重复事件不报错
-	}
-	if !CanTransition(from, to) {
-		return nil, fmt.Errorf("%w: %s -> %s", ErrIllegalTransition, from, to)
-	}
-	ok, err := m.repo.Transition(ctx, dedupKey, from, to)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("%w: %s -> %s", ErrConflict, from, to)
-	}
-	now := m.now()
-	ev := Event{DedupKey: dedupKey, Kind: EventTransition, From: from, To: to, Note: note, At: now}
-	if to == StateReorged {
-		ev.Kind = EventRetract
-	}
-	if err := m.repo.AppendEvent(ctx, ev); err != nil {
-		return nil, err
-	}
-
-	// 清理旧定时器，装新的。
-	m.mu.Lock()
-	if old := m.timers[dedupKey]; old != nil {
-		old.Stop()
-		delete(m.timers, dedupKey)
-	}
-	if to == StateConfirming || to == StateConfirmed {
-		tm := &Timer{cancel: make(chan struct{})}
-		m.timers[dedupKey] = tm
-		go m.arm(tm, dedupKey, to)
-	}
-	hooks := append([]func(*Alert){}, m.hooks...)
-	m.mu.Unlock()
-
-	updated := *cur
-	updated.State = to
-	updated.UpdatedAt = now
-	for _, fn := range hooks {
-		fn(&updated)
-	}
-	return &updated, nil
-}
-
-// arm 在定时器到点时触发超时迁移。
-func (m *Machine) arm(tm *Timer, dedupKey string, from State) {
-	var d time.Duration
-	if from == StateConfirming {
-		d = m.opts.ConfirmAfter
-	} else {
-		d = m.opts.FinalAfter
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-tm.cancel:
-		return
-	case <-t.C:
-	}
-	ctx := context.Background()
-	var err error
-	switch from {
-	case StateConfirming:
-		_, err = m.OnTimeout(ctx, dedupKey)
-	case StateConfirmed:
-		_, err = m.OnFinalized(ctx, dedupKey)
-	}
-	_ = err // 超时路径尽力而为，失败由对账兜底
-}
-
-// OnDetected 处理「新告警」：DETECTED → CONFIRMING。
-func (m *Machine) OnDetected(ctx context.Context, dedupKey string) (*Alert, error) {
-	return m.move(ctx, dedupKey, StateConfirming, "confirmation window started")
+	return m.move(ctx, a.DedupKey, StateConfirming, "confirmation window started")
 }
 
 // OnConfirmation 处理确认数更新：达到 N 才 CONFIRMING → CONFIRMED。
 func (m *Machine) OnConfirmation(ctx context.Context, dedupKey string, confs uint64) (*Alert, error) {
 	if confs < m.opts.MaxConfirm {
-		a, err := m.repo.Get(ctx, dedupKey)
-		if err != nil {
-			return nil, err
-		}
-		return a, nil // 还没到 N，状态不变
+		return m.repo.Get(ctx, dedupKey)
 	}
-	return m.move(ctx, dedupKey, StateConfirmed, fmt.Sprintf("%d confirmations >= %d", confs, m.opts.MaxConfirm))
+	return m.move(ctx, dedupKey, StateConfirmed,
+		fmt.Sprintf("%d confirmations >= %d", confs, m.opts.MaxConfirm))
 }
 
 // OnFinalized 处理最终确认：CONFIRMED → FINALIZED。
@@ -341,4 +261,104 @@ func (m *Machine) OnReorg(ctx context.Context, dedupKey, reason string) (*Alert,
 // OnTimeout 处理确认超时：CONFIRMING → EXPIRED。
 func (m *Machine) OnTimeout(ctx context.Context, dedupKey string) (*Alert, error) {
 	return m.move(ctx, dedupKey, StateExpired, "confirmation window timed out")
+}
+
+// move 执行一次迁移：校验合法性 → 条件更新（同事务写事件）→ 换定时器 → 回调。
+func (m *Machine) move(ctx context.Context, dedupKey string, to State, note string) (*Alert, error) {
+	if m.isClosed() {
+		return nil, ErrClosed
+	}
+
+	cur, err := m.repo.Get(ctx, dedupKey)
+	if err != nil {
+		return nil, err
+	}
+	from := cur.State
+	if from == to {
+		return cur, nil // 幂等：重复事件不报错
+	}
+	if !CanTransition(from, to) {
+		return nil, fmt.Errorf("%w: %s -> %s", ErrIllegalTransition, from, to)
+	}
+
+	now := m.now()
+	ev := Event{DedupKey: dedupKey, Kind: EventTransition, From: from, To: to, Note: note, At: now}
+	if to == StateReorged {
+		// 撤回是独立消息：已经有人基于原告警行动过，必须主动通知他们。
+		ev.Kind = EventRetract
+	}
+	ok, err := m.repo.Transit(ctx, dedupKey, from, to, ev)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: %s -> %s", ErrConflict, from, to)
+	}
+
+	m.rearm(dedupKey, to)
+
+	updated := *cur
+	updated.State = to
+	updated.UpdatedAt = now
+	for _, fn := range m.hooksSnapshot() {
+		fn(&updated)
+	}
+	return &updated, nil
+}
+
+// rearm 清理旧定时器并为进入的中间状态装一个新定时器。
+func (m *Machine) rearm(dedupKey string, to State) {
+	m.mu.Lock()
+	if old := m.timers[dedupKey]; old != nil {
+		old.Stop()
+		delete(m.timers, dedupKey)
+	}
+	var tm *Timer
+	if to == StateConfirming || to == StateConfirmed {
+		tm = &Timer{cancel: make(chan struct{})}
+		m.timers[dedupKey] = tm
+	}
+	m.mu.Unlock()
+
+	if tm != nil {
+		go m.arm(tm, dedupKey, to)
+	}
+}
+
+// arm 在定时器到点时触发超时迁移。
+//
+// 超时路径尽力而为：失败由对账兜底，不在这里重试（重试会掩盖真正的问题）。
+func (m *Machine) arm(tm *Timer, dedupKey string, from State) {
+	d := m.opts.ConfirmAfter
+	if from == StateConfirmed {
+		d = m.opts.FinalAfter
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-tm.cancel:
+		return
+	case <-t.C:
+	}
+
+	// 超时迁移失败（竞争、已关闭）不在这里重试：对账循环会兜底。
+	ctx := context.Background()
+	switch from {
+	case StateConfirming:
+		_, _ = m.OnTimeout(ctx, dedupKey)
+	case StateConfirmed:
+		_, _ = m.OnFinalized(ctx, dedupKey)
+	}
+}
+
+func (m *Machine) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
+func (m *Machine) hooksSnapshot() []func(*Alert) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]func(*Alert){}, m.hooks...)
 }

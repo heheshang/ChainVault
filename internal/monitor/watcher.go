@@ -1,223 +1,461 @@
-// Package monitor 提供链上监控的监听与判定逻辑（T4.2）。
+// Package monitor 编排「订阅 → 判定 → 告警」这条实时链路。
 //
-// # 这个包负责什么
+// 分工：internal/chain/eth 只负责拿到事件（协议语义），本包负责判断一个事件
+// 是否值得惊动人（业务语义：阈值、目标匹配、去重、补扫）。
 //
-// internal/chain/eth 负责「拿到事件」，internal/monitor 负责「编排监听 + 判定」。
-// watcher.go 是 T4.2 的产出：配置驱动的多目标监听器，每个目标一条 goroutine，
-// 所有事件汇入一个共享 channel，由 errgroup 统管生命周期。
-//
-// # 设计要点
-//
-//  1. 配置驱动：监听列表从 Targets 读取，加/删地址不改代码（重载或重启均可生效）。
-//  2. 每个目标一个 goroutine：errgroup.Go 为每个目标启动一个订阅 worker；
-//     任一 worker 返回错误时，errgroup.WithContext 的 ctx 被取消，
-//     其余 worker 收到 ctx.Done() 后退出。
-//  3. 事件汇入一个 channel：所有 worker 把解码后的 chain.Transfer 写入
-//     同一个 out channel，下游（告警/风控）只消费这一个 channel。
-//
-// # 生命周期与 channel 所有权（谁退出、退出时谁关 channel）
-//
-//   - Watcher.Run 是 channel 的【创建者】与【关闭者】：
-//     它创建 out channel，启动所有 worker，等 errgroup 全部返回后
-//     close(out)。下游消费者读到 channel 关闭后退出。
-//   - 任一 worker 失败 → errgroup cancel ctx → 所有 worker 退出 →
-//     Run 的 wg.Wait() 返回 → Run close(out)。
-//   - ctx 取消（外部信号）→ errgroup cancel → 同上。
-//   - 单点订阅失败（fake 注入）不影响其他 worker：worker 内部把单次失败
-//     记录日志并返回错误，errgroup 取消 ctx 触发整体退出；
-//     但业务层可通过 WithContinueOnError 选项让单点失败不取消整体
-//     （见 WatcherOption）。默认行为：单点失败 → 整体优雅退出。
-//
-// # Go 1.22 循环变量
-//
-// 循环里 `for _, t := range targets` 的 t 在 Go 1.22+ 已是每次迭代的新变量，
-// 但团队协作建议保留 `target := target` 以兼容老版本读者与静态检查。
-//
-// # 自问：channel 不是必选项
-//
-// 文档说「channel 不是必选项」——什么场景下共享内存加锁比 channel 更直白？
-//
-// 答：当生产者与消费者之间是【多对多、需要随机读取、且消费顺序不重要】的
-// 访问模式时，共享内存 + 锁更直白：
-//
-//   - 多个 worker 各自更新不同地址的「最新区块号」到一张 map，
-//     消费者按地址随机查询：用 sync.RWMutex 保护 map，写者写自己的 key，
-//     读者 RLock 查 map，比给每个地址开一个 channel 再 fan-in 简单得多。
-//   - 计数器/指标聚合：atomic 或 mutex 保护的整数，比 channel 传递
-//     「+1 消息」再由消费者累加少一次上下文切换与内存分配。
-//   - 状态机迁移：需要条件更新（CAS / mutex），channel 的「发送即投递」语义
-//     无法表达「仅当当前状态为 X 才迁移到 Y」的原子性。
-//
-// 反过来，channel 适合【一对一/一对多的流式数据、生产者消费者解耦、
-// 需要背压或有序传递】的场景。本 watcher 用 channel 是因为事件是流，
-// 下游按到达顺序处理；但「监听列表配置」本身是共享状态，用 map+锁更合适。
+// 只依赖 chain.Client 这一个窄接口，因此测试不需要节点，换链也不需要改判据。
 package monitor
 
 import (
 	"context"
 	"errors"
-	"fmt"
-
-	"golang.org/x/sync/errgroup"
+	"log/slog"
+	"math/big"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/kiven/chain/vault/internal/chain"
 )
 
-// ============================================================
-// 错误
-// ============================================================
-
+// 监听相关错误。
 var (
 	// ErrNoTargets 表示监听列表为空。
 	ErrNoTargets = errors.New("monitor: no targets configured")
-
-	// ErrTargetFailed 表示某个监听目标失败（单点失败）。
-	ErrTargetFailed = errors.New("monitor: target subscription failed")
 )
 
-// ============================================================
-// 配置
-// ============================================================
-
-// Target 是一个监听目标：代币合约地址 + 可选的地址过滤。
+// Target 是一个监听目标：代币合约 + 可选的地址与金额过滤。
 type Target struct {
-	// Name 是目标的可读名称（用于日志与指标）。
+	// Name 是目标的可读名称（日志与指标标签）。
 	Name string
-	// Token 是代币合约地址。
+	// Token 是代币合约地址（零值 = 不限定合约，即全链 Transfer）。
 	Token chain.Address
 	// Senders 限制转出方（空 = 不限）。
 	Senders []chain.Address
 	// Recipients 限制转入方（空 = 不限）。
 	Recipients []chain.Address
-	// MinAmount 最小金额阈值（nil = 不过滤）。
-	MinAmount interface{ Cmp(*interface{}) int } // placeholder, replaced below
+	// MinAmount 是最小金额阈值，单位是代币最小单位整数（nil = 不过滤）。
+	//
+	// 必须已按 decimals 换算，换算入口是 ThresholdFromTokens。
+	// 直接填「100000」会把 0.1 个 USDT 当大额。
+	MinAmount *big.Int
 }
 
-// WatcherConfig 是监听器的配置。
-type WatcherConfig struct {
-	// Targets 是监听目标列表（配置驱动，加/删地址不改代码）。
-	Targets []Target
-
-	// BufferSize 是事件 channel 的缓冲大小。
-	BufferSize int
+// Validate 检查目标配置是否自洽。
+func (t Target) Validate() error {
+	if t.Name == "" {
+		return errors.New("monitor: target name is required")
+	}
+	return ValidateThreshold(t.MinAmount)
 }
 
-// ============================================================
-// 监听器
-// ============================================================
+// query 把目标翻译成链侧查询条件。
+func (t Target) query() chain.TransferQuery {
+	q := chain.TransferQuery{
+		Senders:    t.Senders,
+		Recipients: t.Recipients,
+		MinAmount:  t.MinAmount,
+	}
+	if !t.Token.IsZero() {
+		q.Tokens = []chain.Address{t.Token}
+	}
+	return q
+}
 
-// Source 是订阅源接口（由 internal/chain 提供）。
+// equal 报告两个目标是否等价（参数没变就不必重启订阅）。
+//
+// 不能用 ==：MinAmount 是指针，地址是切片。
+func (t Target) equal(o Target) bool {
+	if t.Name != o.Name || t.Token != o.Token {
+		return false
+	}
+	if !sameAddresses(t.Senders, o.Senders) || !sameAddresses(t.Recipients, o.Recipients) {
+		return false
+	}
+	switch {
+	case t.MinAmount == nil || o.MinAmount == nil:
+		return t.MinAmount == o.MinAmount
+	default:
+		return t.MinAmount.Cmp(o.MinAmount) == 0
+	}
+}
+
+func sameAddresses(a, b []chain.Address) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Event 是命中某个监听目标的一笔转账。
+//
+// 带上 Target 是因为下游（告警正文、指标标签）必须能回答「哪个目标报的」。
+type Event struct {
+	Target   string
+	Transfer chain.Transfer
+}
+
+// Source 是订阅源（由 internal/chain/eth.Subscriber 满足）。
 type Source interface {
 	SubscribeTransfers(ctx context.Context, q chain.TransferQuery) (<-chan chain.Transfer, error)
 }
 
+// WatcherConfig 是监听器配置。
+type WatcherConfig struct {
+	// Targets 是监听目标列表（配置驱动：加删地址不改代码）。
+	Targets []Target
+	// BufferSize 是事件 channel 的缓冲大小（默认 64）。
+	BufferSize int
+	// BaseBackoff 是单个目标重订阅的退避基数（默认 500ms）。
+	BaseBackoff time.Duration
+	// MaxBackoff 是退避上限（默认 30s）。
+	MaxBackoff time.Duration
+	// MaxRetries 是单个目标连续失败多少次后放弃（0 = 一直重试）。
+	MaxRetries int
+	// CatchUp 在订阅断开后、重订阅之前被调用，用于补齐断线期间的区间。
+	//
+	// from 是该目标最后一条已转发事件的区块高度（还没有事件时为 0）。
+	// 返回的转账会作为普通事件进入事件流；与实时流重复的部分
+	// 由下游的去重键（告警 dedup_key）吸收，这里不做二次去重。
+	// 返回错误只记日志：补扫失败不应阻止重订阅。
+	CatchUp func(ctx context.Context, t Target, from uint64) ([]chain.Transfer, error)
+	// Logger 可选。
+	Logger *slog.Logger
+}
+
+func (c WatcherConfig) withDefaults() WatcherConfig {
+	if c.BufferSize <= 0 {
+		c.BufferSize = 64
+	}
+	if c.BaseBackoff <= 0 {
+		c.BaseBackoff = 500 * time.Millisecond
+	}
+	if c.MaxBackoff <= 0 {
+		c.MaxBackoff = 30 * time.Second
+	}
+	return c
+}
+
 // Watcher 是配置驱动的多目标监听器。
+//
+// 目标集合可以在运行时变更（Reload）：每个目标有自己的 worker 与取消函数，
+// 新增的目标起一个新 worker，被删除的目标取消自己的 worker，未变化的目标
+// 完全不受影响（不会因为一次 reload 断掉正在工作的订阅）。
 type Watcher struct {
 	cfg    WatcherConfig
 	source Source
+	log    *slog.Logger
 
-	// continueOnError 控制单点失败是否取消整体。
-	continueOnError bool
+	// active 是当前仍在工作的目标数（指标与健康检查用）。
+	active atomic.Int64
+
+	mu      sync.Mutex
+	wg      sync.WaitGroup
+	targets map[string]Target        // 当前目标（按 Name）
+	workers map[string]*targetWorker // 当前 worker（按 Name）
+	root    context.Context          // Run 的 ctx，Reload 用它派生 worker
+	out     chan<- Event
+	running bool
 }
 
-// WatcherOption 配置 Watcher 的选项。
-type WatcherOption func(*Watcher)
-
-// WithContinueOnError 让单点订阅失败不取消整体监听。
-func WithContinueOnError(w *Watcher) {
-	w.continueOnError = true
+// targetWorker 是一个目标 worker 的生命周期句柄。
+type targetWorker struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
-// NewWatcher 创建一个监听器。
-func NewWatcher(cfg WatcherConfig, source Source, opts ...WatcherOption) *Watcher {
-	w := &Watcher{cfg: cfg, source: source}
-	for _, o := range opts {
-		o(w)
+// NewWatcher 创建监听器。
+func NewWatcher(cfg WatcherConfig, source Source) *Watcher {
+	cfg = cfg.withDefaults()
+	w := &Watcher{
+		cfg:     cfg,
+		source:  source,
+		log:     cfg.Logger,
+		targets: map[string]Target{},
+		workers: map[string]*targetWorker{},
 	}
-	if w.cfg.BufferSize <= 0 {
-		w.cfg.BufferSize = 64
+	for _, t := range cfg.Targets {
+		w.targets[t.Name] = t
 	}
 	return w
 }
 
-// Run 启动所有监听 goroutine，事件汇入一个 channel。
-//
-// 返回的 channel 由 Run 创建并关闭：
-//   - 所有 worker 正常退出或 ctx 取消后，Run close(out)。
-//   - 调用方读到 channel 关闭后应退出消费循环。
-//
-// errgroup.WithContext 保证任一 worker 失败时 ctx 被取消，
-// 其余 worker 收到 ctx.Done() 后退出，不留悬挂 goroutine。
-func (w *Watcher) Run(ctx context.Context) (<-chan chain.Transfer, error) {
-	if len(w.cfg.Targets) == 0 {
-		return nil, ErrNoTargets
+// Validate 校验全部目标（启动自检：避免带着错配置跑一晚上什么都没监听）。
+func (w *Watcher) Validate() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.targets) == 0 {
+		return ErrNoTargets
 	}
-
-	out := make(chan chain.Transfer, w.cfg.BufferSize)
-
-	g, gctx := errgroup.WithContext(ctx)
-
-	for _, target := range w.cfg.Targets {
-		// Go 1.22+ 循环变量已是每次迭代新变量，但保留显式拷贝便于团队协作与老版本兼容。
-		target := target
-
-		g.Go(func() error {
-			return w.runTarget(gctx, target, out)
-		})
-	}
-
-	// 关闭 channel 的责任在 Run：等所有 worker 退出后 close(out)。
-	// 谁退出、退出时谁关 channel：Run 是 channel 的创建者与关闭者，
-	// worker 只往里写，不关闭。
-	go func() {
-		if err := g.Wait(); err != nil {
-			// 单点失败或整体取消：记录日志，ctx 已被 errgroup 取消。
-			_ = err
+	for _, t := range w.targets {
+		if err := t.Validate(); err != nil {
+			return err
 		}
+	}
+	return nil
+}
+
+// ActiveTargets 返回仍在工作的目标数。
+//
+// 掉到 0 而进程还活着，说明全部目标的订阅都放弃了 —— 这必须告警。
+func (w *Watcher) ActiveTargets() int {
+	return int(w.active.Load())
+}
+
+// Run 启动所有监听 worker，事件汇入一个 channel。
+//
+// channel 的所有权：Run 创建、Run 关闭。调用方读到关闭即表示所有 worker 已退出。
+//
+// 单个目标的订阅失败或断流不会波及别的目标：它在目标内部退避重试
+// （见 runTarget）。一个合约地址配错不该让全部监听停摆。
+func (w *Watcher) Run(ctx context.Context) (<-chan Event, error) {
+	if err := w.Validate(); err != nil {
+		return nil, err
+	}
+
+	out := make(chan Event, w.cfg.BufferSize)
+
+	w.mu.Lock()
+	w.root = ctx
+	w.out = out
+	w.running = true
+	for name, t := range w.targets {
+		w.startLocked(name, t)
+	}
+	w.mu.Unlock()
+
+	// ctx 结束时取消全部 worker，等它们全部退出后关闭 out。
+	//
+	// 顺序很关键：先在锁内置 running=false（Reload 之后不再起新 worker），
+	// 再在锁外等 wg。被 Reload 删除但仍在退出的 worker 也计入 wg，
+	// 因此 close(out) 时不可能还有人在向它发送。
+	go func() {
+		<-ctx.Done()
+		w.mu.Lock()
+		w.running = false
+		for _, wk := range w.workers {
+			wk.cancel()
+		}
+		w.mu.Unlock()
+
+		w.wg.Wait()
 		close(out)
 	}()
-
 	return out, nil
 }
 
-// runTarget 是单个监听目标的 worker。
+// Reload 用新目标集合替换当前配置。
 //
-// 单点失败处理：
-//   - 默认（continueOnError=false）：返回错误 → errgroup 取消 ctx → 整体退出。
-//   - continueOnError=true：记录日志，返回 nil → 不影响其他目标。
-func (w *Watcher) runTarget(ctx context.Context, target Target, out chan<- chain.Transfer) error {
-	q := chain.TransferQuery{
-		Tokens:     []chain.Address{target.Token},
-		Senders:    target.Senders,
-		Recipients: target.Recipients,
+// 按 Name 做增量：新增的启动，删除的取消，同名同参数的保持不动。
+// 返回新增 / 删除 / 保留的数量，便于日志观察。
+func (w *Watcher) Reload(targets []Target) (added, removed, kept int, err error) {
+	next := make(map[string]Target, len(targets))
+	for _, t := range targets {
+		if err := t.Validate(); err != nil {
+			return 0, 0, 0, err
+		}
+		next[t.Name] = t
+	}
+	if len(next) == 0 {
+		// 与 Validate 一致：全部删掉多半是配置写错，而不是「有意停用监听」。
+		return 0, 0, 0, ErrNoTargets
 	}
 
-	ch, err := w.source.SubscribeTransfers(ctx, q)
-	if err != nil {
-		if w.continueOnError {
-			// 单点订阅失败：记录并继续，不影响其他目标。
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	for name, t := range next {
+		old, ok := w.targets[name]
+		switch {
+		case !ok:
+			added++
+		case old.equal(t):
+			kept++
+		default:
+			// 同名但参数变了：重启 worker（算一删一增）。
+			added++
+			removed++
+		}
+	}
+	for name := range w.targets {
+		if _, ok := next[name]; !ok {
+			removed++
+		}
+	}
+
+	// 先停被删或参数变化的，再起新增的：避免同名目标同时跑两个 worker。
+	//
+	// 删除时只在 map 里移除并取消，不等待退出：退出中的 worker 可能还在往
+	// out 发最后一条事件，等待它就是让 Reload 阻塞在事件消费速度上。
+	// 关闭 out 时由 Run 的 wg.Wait 兜底。
+	for name, wk := range w.workers {
+		t, ok := next[name]
+		if !ok || !w.targets[name].equal(t) {
+			wk.cancel()
+			delete(w.workers, name)
+		}
+	}
+	w.targets = next
+	if w.running {
+		for name, t := range next {
+			if _, ok := w.workers[name]; !ok {
+				w.startLocked(name, t)
+			}
+		}
+	}
+	return added, removed, kept, nil
+}
+
+// startLocked 起一个目标 worker（调用方持有锁）。
+func (w *Watcher) startLocked(name string, t Target) {
+	ctx, cancel := context.WithCancel(w.root)
+	wk := &targetWorker{cancel: cancel, done: make(chan struct{})}
+	w.workers[name] = wk
+	out := w.out
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		defer close(wk.done)
+		w.runTarget(ctx, t, out)
+	}()
+}
+
+// runTarget 是单个目标的 worker：订阅 → 转发 → 断了退避重订阅。
+//
+// 每次断线后、重订阅前，先调用 CatchUp 补齐断线期间的区间：
+// 订阅只在「有新日志」时推送，断线窗口里的事件永远丢失，
+// 只有区间扫描能把它们捞回来。
+func (w *Watcher) runTarget(ctx context.Context, target Target, out chan<- Event) error {
+	w.active.Add(1)
+	defer w.active.Add(-1)
+
+	q := target.query()
+	attempt := 0
+	var lastBlock uint64
+	for {
+		if err := ctx.Err(); err != nil {
 			return nil
 		}
-		return fmt.Errorf("%w: %s: %v", ErrTargetFailed, target.Name, err)
-	}
 
+		ch, err := w.source.SubscribeTransfers(ctx, q)
+		if err == nil {
+			attempt = 0
+			var caught uint64
+			caught, err = w.forward(ctx, target, ch, out, lastBlock)
+			if caught > lastBlock {
+				lastBlock = caught
+			}
+			if err == nil {
+				// 上游 channel 正常关闭：订阅结束，走重订阅路径。
+				err = errors.New("subscription closed")
+			}
+		}
+
+		if ctx.Err() != nil {
+			return nil
+		}
+		if !errors.Is(err, context.Canceled) {
+			w.logWarn("monitor: target interrupted", "target", target.Name, "err", err.Error())
+		}
+
+		attempt++
+		if w.cfg.MaxRetries > 0 && attempt >= w.cfg.MaxRetries {
+			w.logError("monitor: target gave up", "target", target.Name, "attempts", attempt)
+			// 目标放弃后返回 nil：其余目标继续工作，进程不因此退出
+			// （是否整体不可用由 ActiveTargets 的指标判断）。
+			return nil
+		}
+
+		// 断线补扫：先补齐 [lastBlock+1, head]，再退避重订阅。
+		// 放在退避之前，是因为补扫本身也要占用节点配额。
+		if w.cfg.CatchUp != nil && lastBlock > 0 {
+			transfers, err := w.cfg.CatchUp(ctx, target, lastBlock+1)
+			if err != nil {
+				w.logWarn("monitor: catch-up failed", "target", target.Name, "from", lastBlock+1, "err", err.Error())
+			}
+			for _, t := range transfers {
+				select {
+				case out <- Event{Target: target.Name, Transfer: t}:
+				case <-ctx.Done():
+					return nil
+				}
+				if t.Block > lastBlock {
+					lastBlock = t.Block
+				}
+			}
+		}
+
+		if !sleepCtx(ctx, w.backoff(attempt)) {
+			return nil
+		}
+	}
+}
+
+// forward 把订阅 channel 里的事件转发到 out，直到 channel 关闭或 ctx 取消。
+// 返回已转发事件里的最高区块（调用方据此维护补扫起点）。
+func (w *Watcher) forward(ctx context.Context, target Target, ch <-chan chain.Transfer, out chan<- Event, lastBlock uint64) (uint64, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return lastBlock, ctx.Err()
 		case t, ok := <-ch:
 			if !ok {
-				// 上游 channel 关闭：订阅结束。
-				if w.continueOnError {
-					return nil
-				}
-				return fmt.Errorf("%w: %s: subscription closed", ErrTargetFailed, target.Name)
+				return lastBlock, nil
 			}
 			select {
-			case out <- t:
+			case out <- Event{Target: target.Name, Transfer: t}:
+				if t.Block > lastBlock {
+					lastBlock = t.Block
+				}
 			case <-ctx.Done():
-				return ctx.Err()
+				return lastBlock, ctx.Err()
 			}
 		}
+	}
+}
+
+// backoff 计算第 n 次重订阅前的等待：base * 2^(n-1)，封顶 MaxBackoff。
+func (w *Watcher) backoff(n int) time.Duration {
+	if n < 1 {
+		n = 1
+	}
+	const maxShift = 20
+	shift := n - 1
+	if shift > maxShift {
+		shift = maxShift
+	}
+	d := w.cfg.BaseBackoff << uint(shift)
+	if d <= 0 || d > w.cfg.MaxBackoff {
+		return w.cfg.MaxBackoff
+	}
+	return d
+}
+
+// sleepCtx 等待 d，ctx 取消时返回 false。
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func (w *Watcher) logWarn(msg string, args ...any) {
+	if w.log != nil {
+		w.log.Warn(msg, args...)
+	}
+}
+
+func (w *Watcher) logError(msg string, args ...any) {
+	if w.log != nil {
+		w.log.Error(msg, args...)
 	}
 }

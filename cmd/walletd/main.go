@@ -2,17 +2,16 @@
 //
 // # 它在项目里的位置
 //
-// P7 的三块（HD 派生 / 信封加密 / 出金链路）与 T7.3 的风控、T9.3 的审计
-// 此前只有库和测试，没有一个真正的进程把它们装起来。本文件就是那个装配点：
+// 出金链路是唯一接触私钥的代码路径：
 //
-//	HTTP 请求 → 解析与校验 → nonce/gas(链上状态) → 风控闸门(签名之前)
+//	HTTP 请求 → 解析校验 → nonce/gas(链上状态) → 风控闸门(签名之前)
 //	          → 签名 → 广播 → 审计留痕 → 告警入 outbox
 //
 // # 为什么出金要单独一个进程
 //
 // 索引器（cmd/indexer）是只读的：它拿着链和库，永不接触私钥。
-// 出金需要主密钥、需要签名的私钥材料、需要风控的 Redis 令牌桶。
-// 把两者放进同一个进程，等于让「读链的代码」和「持密钥的代码」共享地址空间：
+// 出金需要主密钥、签名材料与风控的 Redis 令牌桶。把两者放进同一个进程，
+// 等于让「读链的代码」和「持密钥的代码」共享地址空间：
 // 索引器里任何一个 RPC 解析漏洞都会变成私钥暴露面。进程边界是最便宜的隔离。
 //
 // # 这个进程刻意不做的事
@@ -25,32 +24,23 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"math/big"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/kiven/chain/vault/internal/alert"
-	"github.com/kiven/chain/vault/internal/apperr"
 	"github.com/kiven/chain/vault/internal/audit"
-	"github.com/kiven/chain/vault/internal/chain"
 	"github.com/kiven/chain/vault/internal/chain/eth"
+	"github.com/kiven/chain/vault/internal/config"
+	"github.com/kiven/chain/vault/internal/httpserver"
 	"github.com/kiven/chain/vault/internal/logx"
 	"github.com/kiven/chain/vault/internal/metrics"
 	"github.com/kiven/chain/vault/internal/risk"
@@ -63,6 +53,23 @@ func main() {
 	ctx := logx.WithTraceID(context.Background(), "walletd")
 	logger = logx.WithTrace(ctx, logger)
 
+	// 子命令 audit-chain：只读地验证审计日志并输出链尾哈希（供外部锚定）。
+	// 不启动服务，也不需要 RPC / 数据库。
+	if len(os.Args) > 1 && os.Args[1] == "audit-chain" {
+		path := os.Getenv("AUDIT_LOG_PATH")
+		if path == "" {
+			path = "audit/chainvault.audit.log"
+		}
+		if len(os.Args) > 2 {
+			path = os.Args[2]
+		}
+		if err := printAuditChain(path); err != nil {
+			logger.Error("audit chain", "err", err.Error())
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(ctx, logger); err != nil {
 		logx.Error(logger, err, "walletd exited")
 		os.Exit(1)
@@ -72,36 +79,19 @@ func main() {
 
 // run 装配并运行出金守护进程，直到 ctx 被取消或出现不可恢复的错误。
 func run(ctx context.Context, logger *slog.Logger) error {
+	cfg, err := config.LoadWalletd()
+	if err != nil {
+		return err
+	}
+
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// ---- 必需配置（缺失即拒绝启动，不给"猜的默认值"）----
-	mnemonic := strings.TrimSpace(os.Getenv("WALLET_MNEMONIC"))
-	if mnemonic == "" {
-		return errors.New("WALLET_MNEMONIC is not set (never defaults: an empty mnemonic must not silently derive a wallet)")
-	}
-	rpcURL := strings.TrimSpace(os.Getenv("RPC_URL"))
-	if rpcURL == "" {
-		return errors.New("RPC_URL is not set")
-	}
-	chainID, err := envPositiveInt64("CHAIN_ID")
-	if err != nil {
-		return err
-	}
-	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
-	if dbURL == "" {
-		return errors.New("DATABASE_URL is not set")
-	}
-	index, err := envUint32("WALLET_ADDRESS_INDEX", 0)
-	if err != nil {
-		return err
-	}
-	from, err := wallet.DeriveAddress(mnemonic, index)
+	from, err := wallet.DeriveAddress(cfg.Mnemonic, cfg.AddressIndex)
 	if err != nil {
 		return fmt.Errorf("derive address: %w", err)
 	}
 
-	// ---- 主密钥 + 信封加密 ----
 	provider, err := wallet.NewEnvKeyProvider(os.Getenv)
 	if err != nil {
 		return fmt.Errorf("master keys: %w", err)
@@ -111,14 +101,13 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return fmt.Errorf("sealer: %w", err)
 	}
 
-	// ---- 链与库 ----
-	rpcClient, err := rpc.New(rpc.Config{Endpoint: rpcURL, Logger: logger})
+	rpcClient, err := rpc.New(rpc.Config{Endpoint: cfg.RPCURL, Logger: logger})
 	if err != nil {
 		return fmt.Errorf("rpc client: %w", err)
 	}
 	reader := eth.NewBatchReader(rpcClient, eth.NewBatchCaller(rpcClient))
 
-	pool, err := pgxpool.New(ctx, dbURL)
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("postgres: %w", err)
 	}
@@ -130,92 +119,43 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 
-	// Redis 可选：配了才有跨进程共享的频控/日累计。
-	var redisClient *redis.Client
-	if redisURL := strings.TrimSpace(os.Getenv("REDIS_URL")); redisURL != "" {
-		opts, err := risk.ParseRedisURL(redisURL)
-		if err != nil {
-			return fmt.Errorf("redis: %w", err)
-		}
-		redisClient = redis.NewClient(opts)
-		defer func() { _ = redisClient.Close() }()
-		if err := redisClient.Ping(ctx).Err(); err != nil {
-			return fmt.Errorf("redis ping: %w", err)
-		}
-	}
-
-	// ---- 风控闸门 ----
-	riskCfg, lists, err := risk.EnvConfig(os.Getenv)
+	redisClient, err := connectRedis(ctx, cfg.RedisURL)
 	if err != nil {
-		return fmt.Errorf("risk config: %w", err)
+		return err
 	}
-	gate := risk.NewGate(riskCfg, lists, risk.NewPostgresRecorder(pool), logger)
-
-	var daily risk.DailyStore
-	var limiter risk.RateLimiter
 	if redisClient != nil {
-		daily = risk.NewRedisDailyStore(redisClient)
-		if riskCfg.RateBurst > 0 {
-			limiter = risk.NewRedisRateLimiter(redisClient, riskCfg.RateBurst, riskCfg.RatePerSec)
-		}
-	} else {
-		daily = risk.NewMemoryDailyStore()
-		if riskCfg.RateBurst > 0 {
-			limiter = risk.NewMemoryRateLimiter(riskCfg.RateBurst, riskCfg.RatePerSec)
-		}
+		defer func() { _ = redisClient.Close() }()
 	}
-	riskState := &risk.State{Daily: daily, Limiter: limiter, Now: time.Now}
 
-	// ---- 审计日志 ----
-	auditPath := envString("AUDIT_LOG_PATH", "audit/chainvault.audit.log")
-	if dir := dirOf(auditPath); dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("audit dir: %w", err)
-		}
-	}
-	auditLog, err := audit.Open(auditPath)
+	gate, riskState, recorder, err := buildRisk(ctx, cfg, pool, redisClient, logger)
 	if err != nil {
-		return fmt.Errorf("audit log: %w", err)
+		return err
+	}
+
+	auditLog, err := openAudit(cfg.AuditPath)
+	if err != nil {
+		return err
 	}
 	defer auditLog.Close() //nolint:errcheck // 退出路径，错误已无从上报
+	go anchorAudit(ctx, auditLog, logger)
 
-	// ---- 指标 ----
 	m := metrics.New(nil)
+	startDispatcher(ctx, cfg, pool, m, logger)
 
-	// ---- 告警派发器（outbox）----
-	logCh := &alert.LogChannel{Logger: logger}
-	var webhook alert.Channel
-	if u := strings.TrimSpace(os.Getenv("ALERT_WEBHOOK_URL")); u != "" {
-		webhook = &alert.WebhookChannel{URL: u}
-	}
-	dispatcher := alert.NewDispatcher(alert.NewPgOutbox(pool),
-		alert.DispatchSender{Routing: alert.DefaultRouting(webhook, nil, logCh), Logger: logger},
-		alert.DispatcherConfig{
-			Workers:     envIntDefault("OUTBOX_WORKERS", 2),
-			BatchSize:   envIntDefault("OUTBOX_BATCH_SIZE", 20),
-			MaxAttempts: envIntDefault("OUTBOX_MAX_ATTEMPTS", 5),
-			Logger:      logger,
-		})
-	go func() {
-		if err := dispatcher.Run(ctx); err != nil && ctx.Err() == nil {
-			logger.Error("outbox dispatcher stopped", "err", err.Error())
-		}
-	}()
-
-	// ---- 出金链路 ----
 	broadcaster := &chainBroadcaster{
-		reader:  reader,
-		from:    from,
-		nonce:   wallet.NewNonceManager(from.Hex(), readerNonce{reader: reader}, nonceStore{pool: pool}),
-		metrics: m,
+		reader:    reader,
+		from:      from,
+		nonce:     wallet.NewNonceManager(from.Hex(), readerNonce{reader: reader}, nonceStore{pool: pool}),
+		metrics:   m,
+		gasFeeCap: cfg.GasFeeCap,
 	}
 	withdrawer := &wallet.Withdrawer{
-		Mastern:     mnemonic,
+		Mastern:     cfg.Mnemonic,
 		Sealer:      sealer,
-		Signer:      &hdSigner{mnemonic: mnemonic, index: index},
+		Signer:      &hdSigner{mnemonic: cfg.Mnemonic, index: cfg.AddressIndex, keys: provider, addr: from},
 		Broadcaster: broadcaster,
 		Risk:        riskChecker{gate: gate, state: riskState},
-		ChainID:     chainID,
+		ChainID:     cfg.ChainID,
 	}
 	h := &handler{
 		withdrawer:  withdrawer,
@@ -223,356 +163,203 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		audit:       auditLog,
 		metrics:     m,
 		pool:        pool,
+		reviewer:    recorder,
 		logger:      logger,
 		from:        from,
-		index:       index,
+		index:       cfg.AddressIndex,
+		gasTipCap:   cfg.GasTipCap,
 	}
 
-	// 管理口（指标/健康检查）与业务口分开，管理口默认只绑回环。
-	if maddr := envString("METRICS_ADDR", "127.0.0.1:9090"); maddr != "" {
-		mux := http.NewServeMux()
-		m.Register(mux)
-		go func() {
-			if err := serve(ctx, maddr, mux, logger, "metrics"); err != nil {
-				logger.Error("metrics server stopped", "addr", maddr, "err", err.Error())
-			}
-		}()
-	}
-	listenAddr := envString("WALLETD_ADDR", "127.0.0.1:8081")
+	startMetrics(ctx, cfg, m, logger)
+
 	logger.Info("walletd starting",
-		"addr", listenAddr,
+		"addr", cfg.Addr,
 		"from", from.Hex(),
-		"chain_id", chainID,
+		"chain_id", cfg.ChainID,
 		"key_id", provider.CurrentKeyID(),
 		"risk_rules", gate.RuleNames(),
 		"redis", redisClient != nil,
-		"audit_path", auditPath,
+		"audit_path", cfg.AuditPath,
 	)
-	return serve(ctx, listenAddr, h.routes(), logger, "walletd")
-}
-
-// ============================================================
-// HTTP
-// ============================================================
-
-// withdrawRequestBody 是 POST /withdraw 的请求体。
-//
-// 刻意不含 nonce：那由链上状态与 NonceManager 决定，调用方给的值只会
-// 制造「重复 nonce」。GasLimit 可选（0 = 由节点估计后留余量）。
-type withdrawRequestBody struct {
-	To        string `json:"to"`
-	Amount    string `json:"amount"`
-	RequestID string `json:"request_id"`
-	GasLimit  uint64 `json:"gas_limit,omitempty"`
-}
-
-type withdrawResponseBody struct {
-	From      string `json:"from"`
-	TxHash    string `json:"tx_hash"`
-	Nonce     uint64 `json:"nonce"`
-	KeyID     string `json:"key_id"`
-	RiskHit   string `json:"risk_hit,omitempty"`
-	RequestID string `json:"request_id"`
-}
-
-type errorBody struct {
-	Error  string `json:"error"`
-	Rule   string `json:"rule,omitempty"`
-	Reason string `json:"reason,omitempty"`
-}
-
-type handler struct {
-	withdrawer  *wallet.Withdrawer
-	broadcaster *chainBroadcaster
-	audit       *audit.Log
-	metrics     *metrics.Metrics
-	pool        *pgxpool.Pool
-	logger      *slog.Logger
-	from        common.Address
-	index       uint32
-}
-
-func (h *handler) routes() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /withdraw", h.withdraw)
-	return mux
-}
-
-// withdraw 处理一条出金请求。
-//
-// 审计在三条路径上都写：参数/风控拒绝、广播失败、成功。
-// 成功的记录里有 tx 哈希；任何没有记录的请求都可以被追问「它去哪了」。
-func (h *handler) withdraw(w http.ResponseWriter, r *http.Request) {
-	start := time.Now()
-	body, req, err := decodeWithdraw(r)
+	srv, err := httpserver.New(cfg.Addr, h.routes(), httpserver.Options{Name: "walletd", Logger: logger})
 	if err != nil {
-		h.auditAppend(audit.Entry{Actor: "walletd", Action: "withdraw.request", Outcome: "error", Detail: err.Error()})
-		writeJSON(w, http.StatusBadRequest, errorBody{Error: err.Error()})
-		return
+		return err
 	}
+	return srv.Serve(ctx)
+}
 
-	nonce, err := h.broadcaster.nonce.Allocate(r.Context())
+// connectRedis 连接 Redis；未配置时返回 nil（频控退回进程内实现）。
+func connectRedis(ctx context.Context, rawURL string) (*redis.Client, error) {
+	if rawURL == "" {
+		return nil, nil
+	}
+	opts, err := risk.ParseRedisURL(rawURL)
 	if err != nil {
-		h.auditAppend(audit.Entry{Actor: "walletd", Action: "withdraw.nonce", Outcome: "error", Subject: req.To.Hex(), Detail: "request=" + req.RequestID + " err=" + err.Error()})
-		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "nonce allocation failed"})
-		return
+		return nil, fmt.Errorf("redis: %w", err)
 	}
-	gasLimit, err := h.broadcaster.estimateGas(r.Context(), req.Amount, req.To)
-	if err != nil {
-		h.auditAppend(audit.Entry{Actor: "walletd", Action: "withdraw.gas", Outcome: "error", Subject: req.To.Hex(), Detail: "request=" + req.RequestID + " err=" + err.Error()})
-		writeJSON(w, http.StatusServiceUnavailable, errorBody{Error: "gas estimation failed"})
-		return
+	client := redis.NewClient(opts)
+	if err := client.Ping(ctx).Err(); err != nil {
+		_ = client.Close()
+		return nil, fmt.Errorf("redis ping: %w", err)
 	}
-	if body.GasLimit > 0 {
-		gasLimit = body.GasLimit
-	}
+	return client, nil
+}
 
-	res, err := h.withdrawer.Execute(r.Context(), wallet.WithdrawRequest{
-		Index:     h.index,
-		To:        req.To,
-		Amount:    req.Amount,
-		Nonce:     nonce,
-		GasLimit:  gasLimit,
-		GasFeeCap: envUint64Default("WALLET_GAS_FEE_CAP", 30_000_000_000),
-		GasTipCap: envUint64Default("WALLET_GAS_TIP_CAP", 1_000_000_000),
-		RequestID: req.RequestID,
-	})
-	entry := audit.Entry{
-		Actor:   "walletd",
-		Action:  "withdraw.sign",
-		Subject: req.To.Hex(),
-		KeyID:   res.KeyID,
-		Detail:  fmt.Sprintf("request=%s amount=%d nonce=%d", req.RequestID, req.Amount, nonce),
-	}
+// buildRisk 装配风控闸门、它的可读写状态，以及人工复核用的留痕。
+func buildRisk(ctx context.Context, cfg *config.Walletd, pool *pgxpool.Pool, rc *redis.Client, logger *slog.Logger) (*risk.Gate, *risk.State, *risk.PostgresRecorder, error) {
+	riskCfg, lists, err := risk.EnvConfig(os.Getenv)
 	if err != nil {
-		entry.Outcome = outcomeOf(err)
-		entry.Detail += " err=" + err.Error()
-		h.auditAppend(entry)
-		h.metrics.RecordBroadcast(entry.Outcome)
-		code := http.StatusInternalServerError
-		if errors.Is(err, wallet.ErrRiskRejected) {
-			code = http.StatusForbidden
+		return nil, nil, nil, fmt.Errorf("risk config: %w", err)
+	}
+	recorder := risk.NewPostgresRecorder(pool)
+	gate := risk.NewGate(riskCfg, lists, recorder, logger)
+
+	var daily risk.DailyStore
+	var limiter risk.RateLimiter
+	if rc != nil {
+		daily = risk.NewRedisDailyStore(rc)
+		if riskCfg.RateBurst > 0 {
+			limiter = risk.NewRedisRateLimiter(rc, riskCfg.RateBurst, riskCfg.RatePerSec)
 		}
-		writeJSON(w, code, errorBody{Error: err.Error(), Rule: res.RiskHit})
-		return
+	} else {
+		daily = risk.NewMemoryDailyStore()
+		if riskCfg.RateBurst > 0 {
+			limiter = risk.NewMemoryRateLimiter(riskCfg.RateBurst, riskCfg.RatePerSec)
+		}
 	}
-
-	entry.Outcome = "allow"
-	entry.Detail += " tx=" + res.TxHash.Hex()
-	if _, aerr := h.audit.Append(entry); aerr != nil {
-		// 广播已经发生；审计失败不能假装成功。返回 500 让调用方去链上核对。
-		h.logger.Error("audit append failed after broadcast", "tx", res.TxHash.Hex(), "err", aerr.Error())
-		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "broadcast succeeded but audit failed; verify tx on chain"})
-		return
-	}
-	h.metrics.RecordBroadcast(metrics.OutcomeSuccess)
-	h.metrics.ObserveAlertLatency(time.Since(start))
-	h.enqueueAlert(r.Context(), res, req)
-
-	writeJSON(w, http.StatusOK, withdrawResponseBody{
-		From: res.From.Hex(), TxHash: res.TxHash.Hex(), Nonce: nonce,
-		KeyID: res.KeyID, RiskHit: res.RiskHit, RequestID: req.RequestID,
-	})
+	return gate, &risk.State{Daily: daily, Limiter: limiter}, recorder, nil
 }
 
-// auditAppend 写一条审计记录；失败只记日志（审计不是请求成败的前提）。
-func (h *handler) auditAppend(e audit.Entry) {
-	if _, err := h.audit.Append(e); err != nil {
-		h.logger.Error("audit append failed", "err", err.Error())
-	}
-}
-
-// enqueueAlert 在成功出金后把一条告警写进 outbox（独立事务）。
+// printAuditChain 打印审计日志的链尾哈希后退出。
 //
-// 失败只记日志：出金已成功，告警是附属通道，不能反过来让调用方以为失败。
-func (h *handler) enqueueAlert(ctx context.Context, res wallet.WithdrawResult, req wallet.WithdrawRequest) {
-	msg := alert.Message{
-		IdempotencyKey: "withdraw:" + res.TxHash.Hex(),
-		Severity:       alert.SeverityInfo,
-		Title:          "withdrawal broadcast",
-		Body:           fmt.Sprintf("from %s to %s amount %d", res.From.Hex(), req.To.Hex(), req.Amount),
-		Fields:         map[string]string{"tx": res.TxHash.Hex(), "request_id": req.RequestID},
-		At:             time.Now(),
-	}
-	payload, err := json.Marshal(msg)
+// 运维在定期锚定（上链 / 异地存储）时使用：把这里输出的值记到外部，
+// 之后再跑一次 VerifyReader 就能发现越界篡改。
+func printAuditChain(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
-		h.logger.Error("alert marshal", "err", err.Error())
-		return
+		return err
 	}
-	tx, err := h.pool.Begin(ctx)
+	defer func() { _ = f.Close() }()
+	if err := audit.VerifyReader(f); err != nil {
+		return fmt.Errorf("audit chain broken: %w", err)
+	}
+	log, err := audit.Open(path)
 	if err != nil {
-		h.logger.Error("alert enqueue begin", "err", err.Error())
-		return
+		return err
 	}
-	defer tx.Rollback(ctx) //nolint:errcheck // 提交后回滚是 no-op
-	if err := alert.Enqueue(ctx, tx, "alert", res.TxHash.Hex(), msg.IdempotencyKey, payload); err != nil {
-		h.logger.Error("alert enqueue", "err", err.Error())
-		return
-	}
-	if err := tx.Commit(ctx); err != nil {
-		h.logger.Error("alert enqueue commit", "err", err.Error())
-	}
-}
-
-func writeJSON(w http.ResponseWriter, code int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-// decodeWithdraw 解析并校验请求体。
-func decodeWithdraw(r *http.Request) (withdrawRequestBody, wallet.WithdrawRequest, error) {
-	var body withdrawRequestBody
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4096))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&body); err != nil {
-		return body, wallet.WithdrawRequest{}, fmt.Errorf("invalid json: %w", err)
-	}
-	if !common.IsHexAddress(body.To) {
-		return body, wallet.WithdrawRequest{}, fmt.Errorf("to %q is not a valid address", body.To)
-	}
-	amount, ok := new(big.Int).SetString(body.Amount, 10)
-	if !ok || amount.Sign() <= 0 || !amount.IsUint64() {
-		return body, wallet.WithdrawRequest{}, fmt.Errorf("amount %q must be a positive integer", body.Amount)
-	}
-	if strings.TrimSpace(body.RequestID) == "" {
-		return body, wallet.WithdrawRequest{}, errors.New("request_id is required (it is the audit/dedup key)")
-	}
-	return body, wallet.WithdrawRequest{
-		To: common.HexToAddress(body.To), Amount: amount.Uint64(), RequestID: body.RequestID,
-	}, nil
-}
-
-// outcomeOf 把错误映射成有限的标签集（基数受控）。
-func outcomeOf(err error) string {
-	switch {
-	case errors.Is(err, wallet.ErrRiskRejected):
-		return "risk_rejected"
-	case errors.Is(err, wallet.ErrAddressMismatch):
-		return "address_mismatch"
-	default:
-		return metrics.OutcomeFailed
-	}
-}
-
-// ============================================================
-// wallet 接口的适配实现
-// ============================================================
-
-// hdSigner 是持有助记词的本地签名器（生产应替换为 KMS/HSM）。
-type hdSigner struct {
-	mnemonic string
-	index    uint32
-}
-
-// Address 实现 wallet.AddressSigner。
-func (s *hdSigner) Address(context.Context) (common.Address, error) {
-	return wallet.DeriveAddress(s.mnemonic, s.index)
-}
-
-// SignTx 实现 wallet.Signer。
-func (s *hdSigner) SignTx(_ context.Context, tx *types.Transaction, chainID int64) (*types.Transaction, error) {
-	priv, err := wallet.DerivePrivateKey(s.mnemonic, s.index)
-	if err != nil {
-		return nil, err
-	}
-	defer wallet.ZeroKey(priv)
-	return types.SignTx(tx, types.LatestSignerForChainID(big.NewInt(chainID)), priv)
-}
-
-// chainBroadcaster 负责 gas 估计与原始交易广播；nonce 由 NonceManager 管。
-type chainBroadcaster struct {
-	reader  *eth.Reader
-	from    common.Address
-	nonce   *wallet.NonceManager
-	metrics *metrics.Metrics
-}
-
-// SendTransaction 实现 wallet.Broadcaster：RLP 编码后走 eth_sendRawTransaction。
-func (b *chainBroadcaster) SendTransaction(ctx context.Context, tx *types.Transaction) error {
-	raw, err := tx.MarshalBinary()
-	if err != nil {
-		b.metrics.RecordRPC("eth_sendRawTransaction", "encode_error")
-		return fmt.Errorf("encode tx: %w", err)
-	}
-	if _, err := b.reader.SendRawTransaction(ctx, "0x"+hex.EncodeToString(raw)); err != nil {
-		b.metrics.RecordRPC("eth_sendRawTransaction", "error")
-		return apperr.Wrap(err, "broadcast")
-	}
-	b.metrics.RecordRPC("eth_sendRawTransaction", "ok")
+	defer log.Close() //nolint:errcheck // 只读用途
+	fmt.Println(log.LastHash())
 	return nil
 }
 
-// estimateGas 估算一笔转账的 gas，并留 20% 余量。
-func (b *chainBroadcaster) estimateGas(ctx context.Context, amount uint64, to common.Address) (uint64, error) {
-	call := map[string]any{
-		"from":  b.from.Hex(),
-		"to":    to.Hex(),
-		"value": "0x" + new(big.Int).SetUint64(amount).Text(16),
+// anchorAudit 周期性把审计链尾哈希写进日志，供外部锚定（上链 / 异地存储）。
+//
+// 哈希链只能证明「内部没被改」；能改日志的人可以重算整条链。
+// 把链尾哈希定期交给外部系统，越界篡改就与外部记录对不上。
+func anchorAudit(ctx context.Context, log *audit.Log, logger *slog.Logger) {
+	t := time.NewTicker(time.Minute)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			logger.Info("audit chain anchor", "last_hash", log.LastHash())
+		}
 	}
-	raw, err := b.reader.EstimateGas(ctx, call)
+}
+
+// openAudit 打开哈希链审计日志。
+func openAudit(path string) (*audit.Log, error) {
+	if dir := dirOf(path); dir != "" {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("audit dir: %w", err)
+		}
+	}
+	log, err := audit.Open(path)
 	if err != nil {
-		return 0, err
+		return nil, fmt.Errorf("audit log: %w", err)
 	}
-	return raw + raw/5, nil
+	return log, nil
 }
 
-// readerNonce 把 eth.Reader 适配成 wallet.NonceAllocator。
-type readerNonce struct{ reader *eth.Reader }
-
-func (r readerNonce) PendingNonce(ctx context.Context, addr string) (uint64, error) {
-	return r.reader.PendingNonceAt(ctx, chain.Address(addr))
+// startDispatcher 启动 outbox 派发器（附属服务：失败只记日志）。
+func startDispatcher(ctx context.Context, cfg *config.Walletd, pool *pgxpool.Pool, m *metrics.Metrics, logger *slog.Logger) {
+	logCh := &alert.LogChannel{Logger: logger}
+	var webhook alert.Channel
+	if cfg.WebhookURL != "" {
+		webhook = &alert.WebhookChannel{URL: cfg.WebhookURL}
+	}
+	d := alert.NewDispatcher(alert.NewPgOutbox(pool),
+		alert.DispatchSender{Routing: alert.DefaultRouting(webhook, nil, logCh), Logger: logger},
+		alert.DispatcherConfig{
+			Workers:     cfg.OutboxWorkers,
+			BatchSize:   cfg.OutboxBatch,
+			MaxAttempts: cfg.OutboxMaxTry,
+			Logger:      logger,
+		})
+	go func() {
+		if err := d.Run(ctx); err != nil && ctx.Err() == nil {
+			logger.Error("outbox dispatcher stopped", "err", err.Error())
+		}
+	}()
+	go reportOutbox(ctx, d, m)
 }
 
-// nonceStore 把本地已用 nonce 存到 Postgres（重启后不回退）。
-type nonceStore struct{ pool *pgxpool.Pool }
+// reportOutbox 把派发器计数转成指标（低频轮询，避免在热路径上加锁）。
+func reportOutbox(ctx context.Context, d *alert.Dispatcher, m *metrics.Metrics) {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
 
-func (s nonceStore) Load(ctx context.Context, addr string) (uint64, bool, error) {
-	var n uint64
-	err := s.pool.QueryRow(ctx, `SELECT nonce FROM wallet_nonces WHERE address = $1`, addr).Scan(&n)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, false, nil
+	var lastSent, lastRetried, lastDead int64
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			sent, _, dead, retried := d.Counters()
+			lastSent = bump(m, metrics.OutboxSent, lastSent, sent)
+			lastRetried = bump(m, metrics.OutboxRetried, lastRetried, retried)
+			lastDead = bump(m, metrics.OutboxDead, lastDead, dead)
+		}
 	}
+}
+
+// bump 把 cur-prev 的增量记进指标，返回新的 prev。
+//
+// 上限 1000：一次轮询里来了几千条消息时，逐个 Inc 会白烧 CPU，
+// 而指标的分辨率本来也不需要精确到这个粒度。
+func bump(m *metrics.Metrics, result string, prev, cur int64) int64 {
+	if delta := cur - prev; delta > 0 {
+		for i := int64(0); i < delta && i < 1000; i++ {
+			m.RecordOutbox(result)
+		}
+	}
+	return cur
+}
+
+// startMetrics 起管理口（默认只绑回环）。
+func startMetrics(ctx context.Context, cfg *config.Walletd, m *metrics.Metrics, logger *slog.Logger) {
+	if cfg.MetricsAddr == "" {
+		return
+	}
+	mux := http.NewServeMux()
+	m.Register(mux)
+	srv, err := httpserver.New(cfg.MetricsAddr, mux, httpserver.Options{Name: "metrics", Logger: logger})
 	if err != nil {
-		return 0, false, err
+		logger.Error("metrics disabled", "err", err.Error())
+		return
 	}
-	return n, true, nil
+	srv.Run(ctx)
 }
 
-func (s nonceStore) Save(ctx context.Context, addr string, nonce uint64) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO wallet_nonces (address, nonce, updated_at)
-		VALUES ($1, $2, now())
-		ON CONFLICT (address) DO UPDATE SET nonce = EXCLUDED.nonce, updated_at = now()`,
-		addr, nonce)
-	return err
-}
-
-// riskChecker 把 risk.Gate 适配成 wallet.RiskChecker。
-type riskChecker struct {
-	gate  *risk.Gate
-	state *risk.State
-}
-
-func (c riskChecker) Check(ctx context.Context, req *wallet.RiskRequest) (wallet.RiskDecision, error) {
-	ctx = risk.WithState(ctx, c.state)
-	amount, ok := new(big.Int).SetString(req.Amount, 10)
-	if !ok {
-		return wallet.RiskDecision{}, fmt.Errorf("bad amount %q", req.Amount)
+// dirOf 返回路径的目录部分（无目录时返回空串）。
+func dirOf(path string) string {
+	if i := strings.LastIndex(path, "/"); i > 0 {
+		return path[:i]
 	}
-	d, err := c.gate.Check(ctx, &risk.Request{
-		Account: req.Account, To: req.To, Amount: amount,
-		Asset: req.Asset, RequestID: req.RequestID,
-	})
-	if err != nil {
-		return wallet.RiskDecision{}, err
-	}
-	return wallet.RiskDecision{Allow: d.Allow, HitRule: d.HitRule, Reason: d.Reason}, nil
+	return ""
 }
-
-// ============================================================
-// 小工具
-// ============================================================
 
 // checkSchema 启动时检查必需的表（不建表：schema 归迁移）。
 func checkSchema(ctx context.Context, pool *pgxpool.Pool) error {
@@ -590,89 +377,4 @@ func checkSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		return fmt.Errorf("missing tables %v: run `make migrate` first", missing)
 	}
 	return nil
-}
-
-func serve(ctx context.Context, addr string, h http.Handler, logger *slog.Logger, name string) error {
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
-	}
-	srv := &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-	errc := make(chan error, 1)
-	go func() { errc <- srv.Serve(ln) }()
-	logger.Info(name+" listening", "addr", ln.Addr().String())
-
-	select {
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return srv.Shutdown(shutdownCtx)
-	case err := <-errc:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-	}
-}
-
-func envString(key, def string) string {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		return v
-	}
-	return def
-}
-
-func envIntDefault(key string, def int) int {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			return n
-		}
-	}
-	return def
-}
-
-func envUint64Default(key string, def uint64) uint64 {
-	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		if n, err := strconv.ParseUint(v, 10, 64); err == nil {
-			return n
-		}
-	}
-	return def
-}
-
-func envPositiveInt64(key string) (int64, error) {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return 0, fmt.Errorf("%s is not set", key)
-	}
-	n, err := strconv.ParseInt(v, 10, 64)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("%s %q must be a positive integer", key, v)
-	}
-	return n, nil
-}
-
-func envUint32(key string, def uint32) (uint32, error) {
-	v := strings.TrimSpace(os.Getenv(key))
-	if v == "" {
-		return def, nil
-	}
-	n, err := strconv.ParseUint(v, 10, 32)
-	if err != nil {
-		return 0, fmt.Errorf("%s %q must be a uint32", key, v)
-	}
-	return uint32(n), nil
-}
-
-func dirOf(path string) string {
-	if i := strings.LastIndex(path, "/"); i > 0 {
-		return path[:i]
-	}
-	return ""
 }
