@@ -102,7 +102,7 @@ jobs:
           echo "✅ 镜像内未发现密钥"
 
       - name: Trivy scan
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.28.0
         with:
           image-ref: chainvault:ci
           severity: HIGH,CRITICAL
