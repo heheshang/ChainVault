@@ -161,21 +161,56 @@ flowchart TD
         EV["evm（地址/签名/ERC-20）"]
     end
 
-    C1 --> MO & AL & CFG & HS & MX & ETH
-    C2 --> IX & ST & CFG & HS & MX & ETH
-    C3 --> WA & RI & AU & AL & CFG & HS & MX & ETH
+    C1 -->|"① 装配"| MO & AL & CFG & HS & MX & ETH
+    C2 -->|"① 装配"| IX & ST & CFG & HS & MX & ETH
+    C3 -->|"① 装配"| WA & RI & AU & AL & CFG & HS & MX & ETH
 
-    MO --> CH
-    IX --> CH & ST
-    AL --> CH
-    WA --> EV
-    RI --> AE
-    AU --> CH
+    MO -->|"② 只用业务类型"| CH
+    IX -->|"② 声明仓储接口"| CH & ST
+    AL -->|"② 只用业务类型"| CH
+    WA -->|"② 声明签名接口"| EV
+    RI -->|"② 用错误分型"| AE
+    AU -->|"② 只用业务类型"| CH
 
-    ETH --> CH & RPC & EV
-    RPC --> AE
-    ST --> CH
+    ETH -->|"③ 实现"| CH & RPC & EV
+    RPC -->|"③ 实现"| AE
+    ST -->|"③ 实现"| CH
+
+    classDef cmdLayer fill:#1f6feb,stroke:#0b3d91,color:#fff
+    classDef domainLayer fill:#2da44e,stroke:#1a6b30,color:#fff
+    classDef infraLayer fill:#bf8700,stroke:#7a5600,color:#fff
+    classDef pureLayer fill:#8250df,stroke:#4c2889,color:#fff
+    class C1,C2,C3 cmdLayer
+    class MO,IX,AL,WA,RI,AU domainLayer
+    class RPC,ETH,ST,CFG,HS,MX,LX,AE infraLayer
+    class CH,EV pureLayer
 ```
+
+图上带编号的箭头就是「流转」的方向，颜色是层：
+
+- **① 装配（cmd → 领域 + 基础设施）**：进程入口把具体实现注入进去，是唯一的「选择者」。
+- **② 声明（领域 → 纯类型，偶尔 → 基础设施）**：领域层定义自己需要的窄接口，
+  只引用 `chain` 的业务类型；`risk` 只借 `apperr` 的错误分型，不碰具体存储。
+- **③ 实现（基础设施 → 纯类型）**：`chain/eth`、`store` 等实现②声明的接口，
+  并向下使用 `chain` 的类型与 `evm` 的编解码。
+
+注意 ② 和 ③ 是**同一条依赖边的两端**：领域层（②）调用接口，基础设施层（③）实现它，
+运行时的调用方向是「领域 → 基础设施」，而编译期的依赖方向是「基础设施 → 领域」。
+这正是依赖倒置：箭头从实现指向接口，而不是反过来。
+
+如果把层压扁成一条流转链，就是：
+
+```mermaid
+flowchart LR
+    S1["① cmd<br/>选择并注入具体实现"] --> S2["② 领域层<br/>定义窄接口（ports）"]
+    S2 --> S3["③ 基础设施层<br/>实现接口（adapters）"]
+    S3 -. "编译期依赖（依赖倒置）" .-> S2
+    S2 --> S4["④ 纯类型层<br/>业务类型 · 零 SDK"]
+    S3 --> S4
+```
+
+左图是运行时的装配顺序，虚线是编译期的反向依赖：只有「实现依赖接口」这一条，
+领域层永远不 import 基础设施层。
 
 依赖只向下：领域层不认识 pgx / go-ethereum，基础设施层实现领域层定义的接口。
 `internal/chain` 与 `internal/evm` 连 SDK 都不认识 —— 所以换链、换数据库、换节点供应商时，
@@ -407,11 +442,11 @@ POST /risk/review  {"request_id": "…", "state": "approved" | "rejected", "note
 
 复核列与原始参数分开，所以复核不会改变「当时风控看到了什么」：
 
-| 列            | 写入方 | 可否修改 |
-| ------------- | ------ | -------- |
-| 原始请求参数  | walletd | ❌ append-only |
-| `review_state` | 复核接口 | ✅ 仅 `pending` 可改 |
-| `review_note` / `reviewed_at` | 复核接口 | ✅ 随复核一起写 |
+| 列                            | 写入方   | 可否修改             |
+| ----------------------------- | -------- | -------------------- |
+| 原始请求参数                  | walletd  | ❌ append-only       |
+| `review_state`                | 复核接口 | ✅ 仅 `pending` 可改 |
+| `review_note` / `reviewed_at` | 复核接口 | ✅ 随复核一起写      |
 
 ### 2.4 查询 API：keyset 分页 + 两级缓存
 
