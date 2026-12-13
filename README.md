@@ -332,6 +332,56 @@ stateDiagram-v2
 **重组判据为什么必须比哈希**：只比高度会把「同高度、不同内容」的重组完全漏掉，
 孤块上的告警会被永远确认为有效。哈希是身份，高度只是位置。
 
+### 2.2.1 monitor 的运行状态图
+
+告警状态机（2.2）描述的是「一条告警走到哪一步」，这里描述的是「monitor 这个进程里的每个目标 worker 此刻在干什么」。
+两者是不同层级：worker 负责把链上事件送进状态机，状态机决定要不要发告警。
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Starting: 启动 / Reload 新增目标
+    Starting --> Validating
+    Validating --> Rejected: 目标配置非法 / 监听列表为空
+    Rejected --> [*]: 进程拒绝启动
+
+    Validating --> Subscribed: SubscribeTransfers 成功
+    Validating --> Backoff: 订阅失败
+
+    Subscribed --> Forwarding: 事件到达
+    Forwarding --> Subscribed: 还有事件
+    Forwarding --> CatchUp: 上游 channel 关闭 / 断流 / ctx 未取消
+    Subscribed --> CatchUp: 订阅报错
+
+    CatchUp --> Backoff: 补扫 [lastBlock+1, head] 完成（失败只记日志）
+    Backoff --> Subscribed: 退避结束（base × 2^n，封顶 MaxBackoff）
+    Backoff --> GaveUp: 连续失败达到 MaxRetries
+    GaveUp --> [*]: 本目标退出，其余目标不受影响
+
+    Subscribed --> Stopped: ctx 取消 / Reload 删除或改参数
+    Forwarding --> Stopped: ctx 取消
+    Backoff --> Stopped: ctx 取消
+    Stopped --> [*]
+```
+
+| 状态          | 含义                                       | 代码位置                  |
+| ------------- | ------------------------------------------ | ------------------------- |
+| `Validating`  | `Validate` 检查目标名称与阈值              | `Watcher.Run`             |
+| `Subscribed`  | 每个目标一个 worker，持有独立订阅          | `runTarget`               |
+| `Forwarding`  | 把订阅 channel 里的事件转发到统一出口       | `forward`                 |
+| `CatchUp`     | 断线后先补扫区间，再重订阅                 | `WatcherConfig.CatchUp`   |
+| `Backoff`     | 指数退避，避免打爆节点                     | `backoff`                 |
+| `GaveUp`      | 达到 `MaxRetries` 后放弃；`ActiveTargets()` 可见 | `runTarget`         |
+| `Stopped`     | ctx 取消或被 Reload 删除                   | `targetWorker.cancel`     |
+
+三条设计约束：
+
+1. **单目标故障不外溢**：任一目标的订阅失败只在它自己的 worker 里退避重试，不影响其它目标；
+   全部目标都放弃时 `ActiveTargets()` 降为 0，由指标告警，而不是让进程崩溃。
+2. **先补扫再退避**：订阅只在「有新日志」时推送，断线窗口里的事件永远丢失，只有区间扫描能捞回来。
+   补扫与实时流重叠的部分由去重键（`txHash:logIndex`）吸收。
+3. **Reload 是增量的**：同名同参数的目标保持不动，不会因为一次配置热更新断掉正在工作的订阅。
+
 ### 2.3 出金链路：所有能拒绝的检查都在副作用之前
 
 ```mermaid
