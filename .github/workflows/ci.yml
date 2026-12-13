@@ -51,7 +51,7 @@ jobs:
         with:
           # 必须用 v2 线（用 go1.27 编译）：v1 线的 latest 用 go1.24 编译，
           # 会在版本检查处直接退出（targeted Go version 1.27 > go1.24）。
-          version: v2.6.2
+          version: v2.15.0
 
   security:
     name: govulncheck
