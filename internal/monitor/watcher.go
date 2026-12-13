@@ -321,7 +321,8 @@ func (w *Watcher) startLocked(name string, t Target) {
 	go func() {
 		defer w.wg.Done()
 		defer close(wk.done)
-		w.runTarget(ctx, t, out)
+		// 返回值只用于记录退出原因：worker 生命周期由 wg 与 done 管理。
+		_ = w.runTarget(ctx, t, out)
 	}()
 }
 

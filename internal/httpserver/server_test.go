@@ -51,7 +51,7 @@ func TestNewRejectsOccupiedPort(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Close()
+	defer func() { _ = first.Close() }()
 
 	if _, err := New(first.Addr(), http.NotFoundHandler(), Options{}); err == nil {
 		t.Fatal("want error when address is already in use")
