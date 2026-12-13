@@ -300,7 +300,6 @@ flowchart TD
 
 ```mermaid
 stateDiagram-v2
-    direction LR
     [*] --> Startup: 进程启动
     Startup --> SelfCheck: validate()（依赖非 nil）
     SelfCheck --> Fatal: 游标指向的块不存在（ErrCursorWithoutData）
@@ -326,16 +325,16 @@ stateDiagram-v2
     CaughtUp --> [*]: ctx 取消（SIGINT/SIGTERM 优雅退出）
 ```
 
-| 状态        | 含义                                                     | 代码位置                        |
-| ----------- | -------------------------------------------------------- | ------------------------------- |
-| `SelfCheck` | 启动时只查一次：游标说扫到 N，库里必须有第 N 块           | `Scanner.checkCursor`           |
-| `ReorgCheck`| 每批前比对游标所指块的哈希，不一致就回溯找分叉点          | `Scanner.scanForReorg`          |
-| `Rollback`  | 单事务删除分叉点之上的数据并把两个游标退回去              | `CursorStore.RollbackTo`        |
-| `Fetch`     | 区块头与日志并发拉取，只读、无副作用                      | `Scanner.fetch`                 |
-| `Commit`    | 数据与游标同一事务：没有中间态，失败即什么都没发生        | `CursorStore.ApplyBatch`        |
-| `Retry`     | 可重试错误退避后重来；重试不需要补偿逻辑                 | `cmd/indexer.scanLoop`          |
-| `CaughtUp`  | 已追平链头，等待下一轮轮询                               | `scanLoop`                      |
-| `Fatal`     | 不可重试错误：继续重试只会刷日志，不会解决问题           | `scanLoop` 返回非 nil           |
+| 状态         | 含义                                               | 代码位置                 |
+| ------------ | -------------------------------------------------- | ------------------------ |
+| `SelfCheck`  | 启动时只查一次：游标说扫到 N，库里必须有第 N 块    | `Scanner.checkCursor`    |
+| `ReorgCheck` | 每批前比对游标所指块的哈希，不一致就回溯找分叉点   | `Scanner.scanForReorg`   |
+| `Rollback`   | 单事务删除分叉点之上的数据并把两个游标退回去       | `CursorStore.RollbackTo` |
+| `Fetch`      | 区块头与日志并发拉取，只读、无副作用               | `Scanner.fetch`          |
+| `Commit`     | 数据与游标同一事务：没有中间态，失败即什么都没发生 | `CursorStore.ApplyBatch` |
+| `Retry`      | 可重试错误退避后重来；重试不需要补偿逻辑           | `cmd/indexer.scanLoop`   |
+| `CaughtUp`   | 已追平链头，等待下一轮轮询                         | `scanLoop`               |
+| `Fatal`      | 不可重试错误：继续重试只会刷日志，不会解决问题     | `scanLoop` 返回非 nil    |
 
 两条刻意的设计：**回滚有深度上限**（超过就退出而不是删数据，避免把「连错链」变成不可恢复的损失）；
 **重试是幂等的**（失败批次在库里什么都没留下，自然从同一游标重来）。
@@ -385,7 +384,6 @@ stateDiagram-v2
 
 ```mermaid
 stateDiagram-v2
-    direction LR
     [*] --> Starting: 启动 / Reload 新增目标
     Starting --> Validating
     Validating --> Rejected: 目标配置非法 / 监听列表为空
@@ -563,45 +561,45 @@ walletd 同时是 HTTP 服务、后台任务和命令行工具，按「请求生
 
 **一次 `POST /withdraw` 的状态迁移**（所有能拒绝的检查都在副作用之前）：
 
+主路径一条竖线走到底，拒绝与异常分支在下面按出口分组：
+
 ```mermaid
 stateDiagram-v2
-    direction LR
     [*] --> Decoding: 收到 POST /withdraw
-    Decoding --> Rejected400: 参数非法 / 风控配置缺失
     Decoding --> Allocating: 请求合法
     Allocating: NonceManager.Allocate（互斥串行）
-    Allocating --> Rejected503: 链上 nonce 读取失败
     Allocating --> Estimating: nonce = max(chainPending, localMax)+1
-    Estimating --> Rejected503: gas 估算失败
     Estimating --> Executing: gasLimit 就绪（可用请求覆盖）
     Executing: Withdrawer.Execute
     Executing --> Deriving: 1. 派生地址
-    Deriving --> Fatal: 助记词 / 路径错误
     Deriving --> CheckingAddress: 1.5 Signer.Address == 派生地址
-    CheckingAddress --> Fatal: 密钥库配错（ErrAddressMismatch）
     CheckingAddress --> Sealing: 2. 取私钥并信封加密
     Sealing --> RiskGate: 3. 风控判定（签名之前）
-    RiskGate --> Blocked: 拒绝（留痕，不签名）
     RiskGate --> Unsealing: 放行
-    Unsealing --> Fatal: 解密失败 / 私钥与地址不符
-    Unsealing --> Signing: 4./4.5 校验通过
+    Unsealing --> Signing: 4./4.5 私钥与地址一致
     Signing --> Broadcasting: 5. SignTx
     Broadcasting --> Confirming: 6. SendTransaction（仅代表进池）
-    Confirming --> Allocated: NonceManager.Confirm 对账一致
+    Confirming --> [*]: 200 + tx_hash · nonce 对账一致
     Confirming --> Halted: nonce 不一致（停并告警）
-    Allocated --> [*]: 200 + tx_hash，写审计与 outbox
-    Blocked --> [*]: 4xx，写审计
-    Rejected400 --> [*]
-    Rejected503 --> [*]
-    Fatal --> [*]: 500，写审计
-    Halted --> [*]: 非重试错误，等待人工
+    Halted --> [*]: 等待人工
+
+    Decoding --> Rejected400: 参数非法 / 风控配置缺失
+    Allocating --> Rejected503: 链上 nonce 读取失败
+    Estimating --> Rejected503: gas 估算失败
+    Deriving --> Fatal: 助记词 / 路径错误
+    CheckingAddress --> Fatal: 密钥库配错（ErrAddressMismatch）
+    RiskGate --> Blocked: 拒绝（留痕，不签名）
+    Unsealing --> Fatal: 解密失败 / 私钥与地址不符
+    Rejected400 --> [*]: 写审计
+    Rejected503 --> [*]: 写审计
+    Fatal --> [*]: 500 · 写审计
+    Blocked --> [*]: 4xx · 写审计
 ```
 
 **进程级状态**：
 
 ```mermaid
 stateDiagram-v2
-    direction LR
     [*] --> Booting: 启动 walletd
     Booting --> Serving: 配置 / 审计日志 / 数据库 / Redis / 风控闸门装配完成
     Booting --> Exiting: 装配失败（fail closed）
@@ -617,14 +615,14 @@ stateDiagram-v2
     Exiting --> [*]
 ```
 
-| 入口 / 任务                  | 做什么                                                          | 代码位置                        |
-| ---------------------------- | --------------------------------------------------------------- | ------------------------------- |
-| `POST /withdraw`             | 完整出金链路（上图）                                            | `handler.withdraw`              |
-| `POST /replace`              | 卡单处理：`speedup` 保 to/value/data 抬 gas；`cancel` 转给自己、value=0 | `handler.replaceTx` / `eth.SpeedUp` / `eth.Cancel` |
-| `GET /risk/pending`          | 列出待复核的风控事件                                            | `handler.listPendingReviews`    |
-| `POST /risk/review`          | 回写复核结论（仅 `pending` 可改，冲突返回 409）                  | `handler.reviewRiskEvent`       |
-| 审计 tip 锚定（每分钟）      | 记录审计链最新哈希，便于外部锚定                                | `anchorAudit`                   |
-| outbox 派发器                | 把待发告警投递到各通道                                          | `startDispatcher` / `reportOutbox` |
+| 入口 / 任务             | 做什么                                                                  | 代码位置                                           |
+| ----------------------- | ----------------------------------------------------------------------- | -------------------------------------------------- |
+| `POST /withdraw`        | 完整出金链路（上图）                                                    | `handler.withdraw`                                 |
+| `POST /replace`         | 卡单处理：`speedup` 保 to/value/data 抬 gas；`cancel` 转给自己、value=0 | `handler.replaceTx` / `eth.SpeedUp` / `eth.Cancel` |
+| `GET /risk/pending`     | 列出待复核的风控事件                                                    | `handler.listPendingReviews`                       |
+| `POST /risk/review`     | 回写复核结论（仅 `pending` 可改，冲突返回 409）                         | `handler.reviewRiskEvent`                          |
+| 审计 tip 锚定（每分钟） | 记录审计链最新哈希，便于外部锚定                                        | `anchorAudit`                                      |
+| outbox 派发器           | 把待发告警投递到各通道                                                  | `startDispatcher` / `reportOutbox`                 |
 
 三类边界：**风控、地址校验、参数校验都在签名之前**；**广播成功只代表进池**，所以紧接着用 `Confirm` 对 nonce；
 **审计三条路径都写**（拒绝、广播失败、成功），没有记录的请求可以被追问「它去哪了」。
