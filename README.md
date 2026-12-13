@@ -294,6 +294,52 @@ flowchart TD
 报表看扫描位：报表的价值是完整，孤块上的数据会在下一份报表里自然修正，报表是快照不是承诺。
 告警看确认位：告警是对外承诺，基于孤块的告警 100% 是误报，而撤回一条已经引发行动的告警代价极大。
 
+### 2.1.1 indexer 的运行状态图
+
+单个 `ScanBatch` 的状态迁移（外层 `scanLoop` 在它们之间循环）：
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Startup: 进程启动
+    Startup --> SelfCheck: validate()（依赖非 nil）
+    SelfCheck --> Fatal: 游标指向的块不存在（ErrCursorWithoutData）
+    SelfCheck --> ReorgCheck: 游标与数据互相印证（或空库）
+    ReorgCheck --> ReorgCheck: 快速路径：最高块哈希一致
+    ReorgCheck --> Rollback: 分叉点 F 找到且深度 ≤ 上限
+    ReorgCheck --> Fatal: 深度 > 上限（ErrReorgTooDeep，需人工）
+    Rollback --> Fetch: RollbackTo 单事务删数据并退游标
+    ReorgCheck --> Fetch: 无重组
+    Fetch: 拉区块头 + 区段日志（事务之外，并发 chunk）
+    Fetch --> Check: 批次内父哈希连续性校验
+    Check --> Fatal: 链不连续 / 日志块不在集合内
+    Check --> Commit: 数据自洽
+    Commit: ApplyBatch：写 blocks/transfers 并推进游标（单事务）
+    Commit --> Fetch: 提交成功，继续下一批
+    Commit --> Retry: 提交失败（事务已回滚，游标没动）
+    Fetch --> Retry: 节点/DB 抖动（可重试）
+    Retry --> Fetch: 退避 RetryInterval 后重扫同一游标
+    Retry --> Fatal: 不可重试（配置 / 归档节点 / 深重组）
+    Check --> CaughtUp: from > head
+    CaughtUp --> ReorgCheck: 轮询 PollInterval 后再看
+    Fatal --> [*]: 进程退出（日志指明原因）
+    CaughtUp --> [*]: ctx 取消（SIGINT/SIGTERM 优雅退出）
+```
+
+| 状态        | 含义                                                     | 代码位置                        |
+| ----------- | -------------------------------------------------------- | ------------------------------- |
+| `SelfCheck` | 启动时只查一次：游标说扫到 N，库里必须有第 N 块           | `Scanner.checkCursor`           |
+| `ReorgCheck`| 每批前比对游标所指块的哈希，不一致就回溯找分叉点          | `Scanner.scanForReorg`          |
+| `Rollback`  | 单事务删除分叉点之上的数据并把两个游标退回去              | `CursorStore.RollbackTo`        |
+| `Fetch`     | 区块头与日志并发拉取，只读、无副作用                      | `Scanner.fetch`                 |
+| `Commit`    | 数据与游标同一事务：没有中间态，失败即什么都没发生        | `CursorStore.ApplyBatch`        |
+| `Retry`     | 可重试错误退避后重来；重试不需要补偿逻辑                 | `cmd/indexer.scanLoop`          |
+| `CaughtUp`  | 已追平链头，等待下一轮轮询                               | `scanLoop`                      |
+| `Fatal`     | 不可重试错误：继续重试只会刷日志，不会解决问题           | `scanLoop` 返回非 nil           |
+
+两条刻意的设计：**回滚有深度上限**（超过就退出而不是删数据，避免把「连错链」变成不可恢复的损失）；
+**重试是幂等的**（失败批次在库里什么都没留下，自然从同一游标重来）。
+
 ### 2.2 告警状态机
 
 ```mermaid
@@ -364,15 +410,15 @@ stateDiagram-v2
     Stopped --> [*]
 ```
 
-| 状态          | 含义                                       | 代码位置                  |
-| ------------- | ------------------------------------------ | ------------------------- |
-| `Validating`  | `Validate` 检查目标名称与阈值              | `Watcher.Run`             |
-| `Subscribed`  | 每个目标一个 worker，持有独立订阅          | `runTarget`               |
-| `Forwarding`  | 把订阅 channel 里的事件转发到统一出口       | `forward`                 |
-| `CatchUp`     | 断线后先补扫区间，再重订阅                 | `WatcherConfig.CatchUp`   |
-| `Backoff`     | 指数退避，避免打爆节点                     | `backoff`                 |
-| `GaveUp`      | 达到 `MaxRetries` 后放弃；`ActiveTargets()` 可见 | `runTarget`         |
-| `Stopped`     | ctx 取消或被 Reload 删除                   | `targetWorker.cancel`     |
+| 状态         | 含义                                             | 代码位置                |
+| ------------ | ------------------------------------------------ | ----------------------- |
+| `Validating` | `Validate` 检查目标名称与阈值                    | `Watcher.Run`           |
+| `Subscribed` | 每个目标一个 worker，持有独立订阅                | `runTarget`             |
+| `Forwarding` | 把订阅 channel 里的事件转发到统一出口            | `forward`               |
+| `CatchUp`    | 断线后先补扫区间，再重订阅                       | `WatcherConfig.CatchUp` |
+| `Backoff`    | 指数退避，避免打爆节点                           | `backoff`               |
+| `GaveUp`     | 达到 `MaxRetries` 后放弃；`ActiveTargets()` 可见 | `runTarget`             |
+| `Stopped`    | ctx 取消或被 Reload 删除                         | `targetWorker.cancel`   |
 
 三条设计约束：
 
@@ -510,6 +556,78 @@ POST /risk/review  {"request_id": "…", "state": "approved" | "rejected", "note
 | 原始请求参数                  | walletd  | ❌ append-only       |
 | `review_state`                | 复核接口 | ✅ 仅 `pending` 可改 |
 | `review_note` / `reviewed_at` | 复核接口 | ✅ 随复核一起写      |
+
+### 2.3.3 walletd 的运行状态图
+
+walletd 同时是 HTTP 服务、后台任务和命令行工具，按「请求生命周期 + 进程生命周期」两块画。
+
+**一次 `POST /withdraw` 的状态迁移**（所有能拒绝的检查都在副作用之前）：
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Decoding: 收到 POST /withdraw
+    Decoding --> Rejected400: 参数非法 / 风控配置缺失
+    Decoding --> Allocating: 请求合法
+    Allocating: NonceManager.Allocate（互斥串行）
+    Allocating --> Rejected503: 链上 nonce 读取失败
+    Allocating --> Estimating: nonce = max(chainPending, localMax)+1
+    Estimating --> Rejected503: gas 估算失败
+    Estimating --> Executing: gasLimit 就绪（可用请求覆盖）
+    Executing: Withdrawer.Execute
+    Executing --> Deriving: 1. 派生地址
+    Deriving --> Fatal: 助记词 / 路径错误
+    Deriving --> CheckingAddress: 1.5 Signer.Address == 派生地址
+    CheckingAddress --> Fatal: 密钥库配错（ErrAddressMismatch）
+    CheckingAddress --> Sealing: 2. 取私钥并信封加密
+    Sealing --> RiskGate: 3. 风控判定（签名之前）
+    RiskGate --> Blocked: 拒绝（留痕，不签名）
+    RiskGate --> Unsealing: 放行
+    Unsealing --> Fatal: 解密失败 / 私钥与地址不符
+    Unsealing --> Signing: 4./4.5 校验通过
+    Signing --> Broadcasting: 5. SignTx
+    Broadcasting --> Confirming: 6. SendTransaction（仅代表进池）
+    Confirming --> Allocated: NonceManager.Confirm 对账一致
+    Confirming --> Halted: nonce 不一致（停并告警）
+    Allocated --> [*]: 200 + tx_hash，写审计与 outbox
+    Blocked --> [*]: 4xx，写审计
+    Rejected400 --> [*]
+    Rejected503 --> [*]
+    Fatal --> [*]: 500，写审计
+    Halted --> [*]: 非重试错误，等待人工
+```
+
+**进程级状态**：
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> Booting: 启动 walletd
+    Booting --> Serving: 配置 / 审计日志 / 数据库 / Redis / 风控闸门装配完成
+    Booting --> Exiting: 装配失败（fail closed）
+    Serving --> Serving: POST /withdraw · POST /replace
+    Serving --> Serving: GET /risk/pending · POST /risk/review
+    Serving --> Serving: GET /healthz
+    Serving --> Anchoring: 每分钟后台任务
+    Anchoring --> Serving: 记录审计链 tip（LastHash）
+    Serving --> Dispatching: 后台 outbox 派发器
+    Dispatching --> Serving: 派发一轮完成
+    Serving --> Draining: SIGINT / SIGTERM（优雅退出）
+    Draining --> [*]: 在途请求完成
+    Exiting --> [*]
+```
+
+| 入口 / 任务                  | 做什么                                                          | 代码位置                        |
+| ---------------------------- | --------------------------------------------------------------- | ------------------------------- |
+| `POST /withdraw`             | 完整出金链路（上图）                                            | `handler.withdraw`              |
+| `POST /replace`              | 卡单处理：`speedup` 保 to/value/data 抬 gas；`cancel` 转给自己、value=0 | `handler.replaceTx` / `eth.SpeedUp` / `eth.Cancel` |
+| `GET /risk/pending`          | 列出待复核的风控事件                                            | `handler.listPendingReviews`    |
+| `POST /risk/review`          | 回写复核结论（仅 `pending` 可改，冲突返回 409）                  | `handler.reviewRiskEvent`       |
+| 审计 tip 锚定（每分钟）      | 记录审计链最新哈希，便于外部锚定                                | `anchorAudit`                   |
+| outbox 派发器                | 把待发告警投递到各通道                                          | `startDispatcher` / `reportOutbox` |
+
+三类边界：**风控、地址校验、参数校验都在签名之前**；**广播成功只代表进池**，所以紧接着用 `Confirm` 对 nonce；
+**审计三条路径都写**（拒绝、广播失败、成功），没有记录的请求可以被追问「它去哪了」。
 
 ### 2.4 查询 API：keyset 分页 + 两级缓存
 
