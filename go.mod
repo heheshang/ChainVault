@@ -2,7 +2,7 @@ module github.com/kiven/chain/vault
 
 go 1.27.1
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/alicebob/miniredis/v2 v2.35.0
